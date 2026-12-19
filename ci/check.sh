@@ -37,12 +37,13 @@ touch "$tmp/run-start"
 
 # Create a disposable iPhone instead of installing test data on a user's simulator.
 xcrun simctl list --json > "$tmp/simulators.json"
-python3 - "$tmp/simulators.json" > "$tmp/selection" <<'PY'
+python3 - "$tmp/simulators.json" "$(xcrun --sdk iphonesimulator --show-sdk-version)" > "$tmp/selection" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
 runtimes = sorted((rt for rt in data["runtimes"] if rt.get("isAvailable")
     and ".SimRuntime.iOS-27-" in rt["identifier"]),
     key=lambda rt: tuple(map(int,rt["version"].split("."))), reverse=True)
+options = []
 for rt in runtimes:
     types = rt.get("supportedDeviceTypes", [])
     ids = [t["identifier"] for t in types if t["identifier"].split(".")[-1].startswith("iPhone-")]
@@ -50,19 +51,24 @@ for rt in runtimes:
         ids = [d["deviceTypeIdentifier"] for d in data["devices"].get(rt["identifier"], [])
                if d.get("isAvailable") and d.get("name","").startswith("iPhone") and d.get("deviceTypeIdentifier")]
     if ids:
-        preferred = next((v for v in ids if v.endswith(".iPhone-17-Pro")), ids[0])
-        print(rt["identifier"], preferred)
-        break
+        for model in ids:
+            rank = (model.endswith(".iPhone-17-Pro"), model.endswith(".iPhone-16-Pro"),
+                    "iPhone-Duo" not in model, rt["version"] == sys.argv[2])
+            options.append((rank, rt["identifier"], model))
+if options:
+    _, runtime, preferred = max(options, key=lambda entry: entry[0])
+    print(runtime, preferred)
 else:
     sys.exit("error: Xcode does not have an available iOS 27 iPhone Simulator runtime.")
 PY
 read -r runtime model < "$tmp/selection"
 echo "Testing on $model with $runtime"
 udid=$(xcrun simctl create "Nagi-CI-$$" "$model" "$runtime")
-xcrun simctl boot "$udid"
+echo "Created $udid. Building simulator target"
 xcodebuild -project Nagi.xcodeproj -scheme Nagi -configuration Debug \
-  -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$tmp/BuildData" \
+  -destination "generic/platform=iOS Simulator" ARCHS=arm64 -derivedDataPath "$tmp/BuildData" \
   -sdk iphonesimulator -quiet build
+echo "Booting simulator"
 xcrun simctl bootstatus "$udid" -b
 xcrun simctl install "$udid" "$tmp/BuildData/Build/Products/Debug-iphonesimulator/Nagi.app"
 documents="$(xcrun simctl get_app_container "$udid" "$bundle" data)/Documents"
