@@ -64,12 +64,11 @@ PY
 read -r runtime model < "$tmp/selection"
 echo "Testing on $model with $runtime"
 udid=$(xcrun simctl create "Nagi-CI-$$" "$model" "$runtime")
-echo "Created $udid. Booting simulator and building simulator target"
-xcrun simctl boot "$udid"
+echo "Created $udid. Building the simulator target before booting the device"
 xcodebuild -project Nagi.xcodeproj -scheme Nagi -configuration Debug \
   -destination "generic/platform=iOS Simulator" ARCHS=arm64 -derivedDataPath "$tmp/BuildData" \
   -sdk iphonesimulator -quiet build
-echo "Waiting for the simulator"
+echo "Booting the simulator"
 xcrun simctl bootstatus "$udid" -b
 xcrun simctl install "$udid" "$tmp/BuildData/Build/Products/Debug-iphonesimulator/Nagi.app"
 documents="$(xcrun simctl get_app_container "$udid" "$bundle" data)/Documents"
@@ -78,21 +77,16 @@ documents="$(xcrun simctl get_app_container "$udid" "$bundle" data)/Documents"
 mkdir -p "$documents"
 cp ci/sunset.mp4 "$documents/.NagiFixture.mp4"
 xcrun simctl launch "$udid" "$bundle" -NagiProbe
-deadline=$((SECONDS+135))
-shot=0
-home=0
+# The app holds each view until simctl finishes and we clear its marker.
+# The single deadline also bounds a stuck view or missing response.
+deadline=$((SECONDS+300))
+panels=(library information settings search player captions speed options)
 while (( SECONDS < deadline )); do
-  if (( ! home )) && [[ -f "$documents/library.txt" ]]; then
-    xcrun simctl io "$udid" screenshot checks/Nagi-library.png
-    home=1
-  fi
-  if (( ! shot )) && [[ -f "$documents/ready.txt" ]]; then
-    xcrun simctl io "$udid" screenshot checks/Nagi-player.png
-    shot=1
-  fi
-  for panel in information settings search captions speed options; do
-    if [[ -f "$documents/capture-$panel.txt" && ! -s "checks/Nagi-$panel.png" ]]; then
+  for panel in "${panels[@]}"; do
+    marker="$documents/capture-$panel.txt"
+    if [[ -f "$marker" ]]; then
       xcrun simctl io "$udid" screenshot "checks/Nagi-$panel.png"
+      rm "$marker"
     fi
   done
   if [[ -s "$documents/probe.txt" ]]; then
@@ -100,11 +94,11 @@ while (( SECONDS < deadline )); do
     cat checks/probe.txt
     echo
     [[ "$(head -c 4 checks/probe.txt)" == PASS ]] || fail "Nagi reported a failed check"
-    if (( ! shot )); then
-      xcrun simctl io "$udid" screenshot checks/Nagi-player.png
-    fi
+    for panel in "${panels[@]}"; do
+      [[ -s "checks/Nagi-$panel.png" ]] || fail "Missing $panel screenshot"
+    done
     exit 0
   fi
   sleep 0.25
 done
-fail "Timed out after 135 seconds waiting for Documents/probe.txt."
+fail "Timed out waiting for Documents/probe.txt."
