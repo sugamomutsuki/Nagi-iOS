@@ -75,7 +75,12 @@ documents="$(xcrun simctl get_app_container "$udid" "$bundle" data)/Documents"
 xcrun simctl launch "$udid" "$bundle" -NagiProbe
 deadline=$((SECONDS+90))
 shot=0
+home=0
 while (( SECONDS < deadline )); do
+  if (( ! home )) && [[ -f "$documents/library.txt" ]]; then
+    xcrun simctl io "$udid" screenshot checks/Nagi-library.png
+    home=1
+  fi
   if (( ! shot )) && [[ -f "$documents/ready.txt" ]]; then
     xcrun simctl io "$udid" screenshot checks/Nagi-player.png
     shot=1
