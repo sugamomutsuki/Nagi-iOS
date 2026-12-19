@@ -2,6 +2,7 @@
 import Foundation
 import AVFoundation
 import SwiftUI
+import UIKit
 
 private struct CheckError: LocalizedError {
     let errorDescription: String?
@@ -18,6 +19,81 @@ private func waitFor(_ label: String, _ test: () -> Bool) async throws {
 }
 
 @MainActor
+private func checkPicker(_ folder: URL) throws {
+    var results: [URL?] = []
+    let view = FolderPicker { results.append($0) }
+    let selected = view.makeCoordinator()
+    let picker = view.makePicker(delegate: selected)
+    guard !picker.allowsMultipleSelection, picker.delegate === selected else {
+        throw CheckError("Single selection or picker delegate missing")
+    }
+    // Simulate UIKit callbacks. Each presentation must complete exactly once.
+    selected.documentPicker(picker, didPickDocumentsAt: [folder])
+    selected.documentPickerWasCancelled(picker)
+    let cancelled = view.makeCoordinator()
+    let other = view.makePicker(delegate: cancelled)
+    cancelled.documentPickerWasCancelled(other)
+    guard results == [folder, nil] else { throw CheckError("Selection or cancellation failed") }
+}
+
+@MainActor
+private func checkFolders(_ library: VideoLibrary, video: URL) async throws -> [Movie] {
+    let files = FileManager.default
+    let documents = URL.documentsDirectory
+    let sub = documents.appendingPathComponent("Films").appendingPathComponent("Summer", isDirectory: true)
+    let first = sub.appendingPathComponent("Beach 1.mp4")
+    try files.createDirectory(at: sub, withIntermediateDirectories: true)
+    try files.moveItem(at: video, to: first)
+    await library.waitForRefresh()
+    guard let local = library.roots.first(where: \.isLocalRoot), local.name == "Nagi",
+          local.count == 1, library.find("Beach").first?.rootID == local.id else {
+        throw CheckError("Automatic discovery in Documents/Films/Summer failed")
+    }
+
+    try files.copyItem(at: first, to: sub.appendingPathComponent("Beach 2.mp4"))
+    await library.waitForRefresh()
+    let films = library.find("Beach").sorted { $0.name < $1.name }
+    guard films.count == 2, films.allSatisfy({ $0.rootID == local.id }) else {
+        throw CheckError("Local refresh missed a new movie")
+    }
+
+    // Exercise a separate bookmark without requesting access to a real user's files.
+    let linked = URL.applicationSupportDirectory.appendingPathComponent("Linked", isDirectory: true)
+    let original = linked.appendingPathComponent("Forest.mp4")
+    try files.createDirectory(at: linked, withIntermediateDirectories: true)
+    try files.copyItem(at: first, to: original)
+    try checkPicker(linked)
+    library.mount([linked])
+    await library.waitForRefresh()
+    guard let mounted = library.roots.first(where: { !$0.isLocalRoot }),
+          mounted.count == 1, library.find("Forest").first?.rootID == mounted.id else {
+        throw CheckError("Separate folder mount or search failed")
+    }
+    let restored = VideoLibrary()
+    await restored.waitForRefresh()
+    guard restored.roots.first(where: \.isLocalRoot)?.id == local.id,
+          restored.find("Beach 1").first?.id == films[0].id,
+          restored.find("Forest").first?.rootID == mounted.id else {
+        throw CheckError("Local identity or mounted bookmark did not survive reload")
+    }
+    // Use the detached library so a duplicate-folder notice cannot interrupt playback.
+    for url in [documents, sub] {
+        restored.mount([url])
+        await restored.waitForRefresh()
+        guard restored.roots.count == 2, restored.find("Beach").count == 2 else {
+            throw CheckError("Duplicate local folder accepted for \(url.lastPathComponent)")
+        }
+    }
+    library.remove(mounted.id)
+    await library.waitForRefresh()
+    guard library.find("Forest").isEmpty, library.find("Beach").count == 2,
+          files.fileExists(atPath: original.path) else {
+        throw CheckError("Unmount changed the local library or removed the original file")
+    }
+    return films
+}
+
+@MainActor
 func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async {
     let folder = URL.documentsDirectory
     func signal(_ name: String, _ value: String) {
@@ -25,22 +101,9 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
     }
     do {
         let video = try await SimulatorProbe.run()
-        let demo = folder.appendingPathComponent("Films")
-        let sub = demo.appendingPathComponent("Summer")
-        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
-        try FileManager.default.moveItem(at: video, to: sub.appendingPathComponent("Beach 1.mp4"))
-        try FileManager.default.copyItem(at: sub.appendingPathComponent("Beach 1.mp4"), to: sub.appendingPathComponent("Beach 2.mp4"))
-        library.mount([demo])
-        await library.waitForRefresh()
-        let films = library.find("Beach").sorted { $0.name < $1.name }
-        guard films.count == 2, library.roots.first?.count == 2 else {
-            throw CheckError("Folder mounting, recursion or search failed")
-        }
+        let films = try await checkFolders(library, video: video)
         let one = films[0]
         library.record(one, position: 1.25, duration: 8, finished: false)
-        let restored = VideoLibrary()
-        await restored.waitForRefresh()
-        guard restored.find("Beach").count == 2 else { throw CheckError("Bookmark restoration failed") }
         let player = PlaybackSession(one, queue: films, library: library)
         present(player)
         try await waitFor("Autoplay or resume failed") { player.ready && player.player.currentTime().seconds > 1.1 }
@@ -77,7 +140,7 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         player.scrub(to: 0.94, ended: true)
         try await waitFor("Pause at end failed") { player.finished && !player.playing }
         guard library.recent.count == 2, library.resumeTime(for: one) == 0 else { throw CheckError("Completion history failed") }
-        signal("probe","PASS • media metadata, original PNG, folder bookmark, search, history, playback, orientation, seek preview, speed, loop, next, stop")
+        signal("probe","PASS • media metadata, original PNG, UIKit picker configuration and callbacks, Documents discovery and refresh, local identity, duplicate prevention, bookmark restore, unmount, search, history, playback, orientation, seek preview, speed, loop, next, stop")
     } catch {
         signal("probe","FAIL • " + error.localizedDescription)
     }
