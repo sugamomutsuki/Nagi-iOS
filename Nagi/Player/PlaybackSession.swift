@@ -1,0 +1,324 @@
+import AVFoundation
+import SwiftUI
+import Combine
+
+@MainActor
+final class PlaybackSession: ObservableObject, Identifiable {
+    let id = UUID()
+    let player = AVPlayer()
+    let queue: [Movie]
+    let library: VideoLibrary
+    @Published private(set) var movie: Movie
+    @Published private(set) var metadata = MovieMetadata()
+    @Published private(set) var duration = 0.0
+    @Published private(set) var position = 0.0
+    @Published private(set) var playing = false
+    @Published private(set) var ready = false
+    @Published private(set) var finished = false
+    @Published private(set) var scrubbing = false
+    @Published private(set) var rate = 1.0
+    @Published private(set) var holding = false
+    @Published private(set) var landscape = false
+    @Published private(set) var errorText: String?
+    @Published private(set) var saving = false
+    @Published var message: String?
+    private var rotationOverride: Bool?
+    private var progressToken: Any?
+    private var statusToken: NSKeyValueObservation?
+    private var observers: [NSObjectProtocol] = []
+    private var loader: Task<Void, Never>?
+    private var seekWorker: Task<Void, Never>?
+    private var pendingSeek: (seconds: Double, exact: Bool)?
+    private var savedAt = -1.0
+    private var sessionActive = false
+    private var userResumed = false
+    private var messageTimer: Task<Void, Never>?
+
+    init(_ movie: Movie, queue: [Movie], library: VideoLibrary) {
+        self.movie = movie
+        self.library = library
+        self.queue = queue
+        player.actionAtItemEnd = .pause
+    }
+
+    var mode: EndMode {
+        EndMode(rawValue: UserDefaults.standard.string(forKey: NagiKeys.mode) ?? "") ?? .stop
+    }
+    var holdRate: Double { max(1, UserDefaults.standard.double(forKey: NagiKeys.holdRate)) }
+    var speed: Double { holding ? holdRate : rate }
+
+    func start() {
+        guard !sessionActive else { return }
+        sessionActive = true
+        let audio = AVAudioSession.sharedInstance()
+        try? audio.setCategory(.playback, mode: .moviePlayback)
+        try? audio.setActive(true)
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] note in
+            guard let item = note.object as? AVPlayerItem else { return }
+            Task { @MainActor in
+                guard let self, item === self.player.currentItem, self.playing,
+                      !self.scrubbing, self.seekWorker == nil else { return }
+                self.didReachEnd()
+            }
+        })
+        observers.append(center.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] note in
+            guard let item = note.object as? AVPlayerItem else { return }
+            Task { @MainActor in
+                guard let self, item === self.player.currentItem else { return }
+                self.fail("播放中断。请检查视频文件是否完整。")
+            }
+        })
+        observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: audio, queue: .main) { [weak self] note in
+            let value = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            if value == AVAudioSession.InterruptionType.began.rawValue {
+                Task { @MainActor in self?.pause() }
+            }
+        })
+        observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: audio, queue: .main) { [weak self] note in
+            let value = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            if value == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
+                Task { @MainActor in self?.pause() }
+            }
+        })
+        progressToken = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 6), queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.tick() }
+        }
+        open(movie, mayResume: true)
+    }
+
+    private func open(_ next: Movie, mayResume: Bool) {
+        loader?.cancel()
+        statusToken = nil
+        seekWorker?.cancel()
+        seekWorker = nil
+        pendingSeek = nil
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        movie = next
+        errorText = nil
+        metadata = MovieMetadata()
+        position = 0
+        duration = 0
+        savedAt = -1
+        finished = false
+        ready = false
+        holding = false
+        scrubbing = false
+        playing = true
+        loader = Task { [weak self] in
+            let metadata = await MovieMetadata.load(url: next.url)
+            guard !Task.isCancelled, let self else { return }
+            self.metadata = metadata
+            let orientation = UserDefaults.standard.string(forKey: NagiKeys.orientation)
+            self.landscape = self.rotationOverride ?? (orientation == "wide" || (orientation != "tall" && metadata.isLandscape))
+            let asset = AVURLAsset(url: next.url)
+            guard metadata.duration > 0, metadata.width > 0,
+                  (try? await asset.load(.isPlayable)) == true else {
+                if !Task.isCancelled { self.fail("无法读取这部影片。请检查文件访问权限或视频编码是否受系统支持。") }
+                return
+            }
+            guard !Task.isCancelled else { return }
+            let item = AVPlayerItem(asset: asset)
+            self.duration = metadata.duration
+            let resume = mayResume && UserDefaults.standard.bool(forKey: NagiKeys.resume) ? self.library.resumeTime(for: next) : 0
+            self.statusToken = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+                Task { @MainActor in
+                    guard let self, self.player.currentItem === item else { return }
+                    if item.status == .failed {
+                        self.fail(item.error?.localizedDescription ?? "无法解码这部影片。")
+                    } else if item.status == .readyToPlay && !self.ready {
+                        self.ready = true
+                        if resume > 0 && resume < self.duration {
+                            self.seek(resume, exact: true)
+                        } else {
+                            self.persist()
+                            self.applyRate()
+                        }
+                    }
+                }
+            }
+            self.player.replaceCurrentItem(with: item)
+        }
+    }
+
+    private func fail(_ text: String) {
+        pause()
+        errorText = text
+        ready = false
+    }
+
+    private func tick() {
+        guard ready, !scrubbing, seekWorker == nil, !finished else { return }
+        let now = player.currentTime().seconds
+        guard now.isFinite else { return }
+        position = min(duration, max(0, now))
+        if abs(savedAt - position) >= 3 { persist() }
+    }
+
+    private func applyRate() {
+        guard sessionActive, ready, !scrubbing, seekWorker == nil, playing else { return }
+        try? AVAudioSession.sharedInstance().setActive(true)
+        player.playImmediately(atRate: Float(speed))
+        UIApplication.shared.isIdleTimerDisabled = true
+    }
+
+    func pause() {
+        playing = false
+        holding = false
+        player.pause()
+        UIApplication.shared.isIdleTimerDisabled = false
+        persist()
+    }
+
+    func toggle() {
+        guard ready else { return }
+        if playing { pause(); return }
+        playing = true
+        if finished || position >= duration {
+            seek(0, exact: true)
+        } else {
+            applyRate()
+        }
+    }
+
+    func rotate() {
+        landscape.toggle()
+        rotationOverride = landscape
+    }
+
+    func setRate(_ value: Double) {
+        rate = value
+        applyRate()
+    }
+
+    func hold(_ enabled: Bool) {
+        guard enabled != holding else { return }
+        if enabled && (!playing || !ready || scrubbing) { return }
+        holding = enabled
+        applyRate()
+    }
+
+    func skip(_ seconds: Double) {
+        guard ready else { return }
+        seek(position + seconds, exact: true)
+    }
+
+    func scrub(to fraction: Double, ended: Bool) {
+        guard ready, fraction.isFinite else { return }
+        if !scrubbing {
+            player.pause()
+            holding = false
+        }
+        scrubbing = !ended
+        seek(fraction * duration, exact: ended)
+    }
+
+    // One in-flight decode. While the thumb moves, keep only the most recent target.
+    // On release the final seek uses zero tolerance and restores the prior play state.
+    private func seek(_ seconds: Double, exact: Bool) {
+        guard ready, let item = player.currentItem else { return }
+        position = min(max(seconds, 0), duration)
+        finished = false
+        pendingSeek = (position, exact)
+        guard seekWorker == nil else { return }
+        player.pause()
+        seekWorker = Task { [weak self] in
+            guard let self else { return }
+            while let job = self.pendingSeek {
+                self.pendingSeek = nil
+                let tolerance = job.exact ? CMTime.zero : CMTime(seconds: 0.12, preferredTimescale: 600)
+                let target = CMTime(seconds: job.seconds, preferredTimescale: 60_000)
+                await self.player.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance)
+                guard !Task.isCancelled, item === self.player.currentItem else { return }
+            }
+            self.seekWorker = nil
+            if !self.scrubbing {
+                if self.position >= self.duration && self.playing {
+                    self.didReachEnd()
+                } else {
+                    self.persist()
+                    self.applyRate()
+                }
+            }
+        }
+    }
+
+    private func didReachEnd() {
+        guard !finished, ready else { return }
+        position = duration
+        finished = true
+        holding = false
+        pause()
+        switch mode {
+        case .stop: break
+        case .repeatOne:
+            playing = true
+            seek(0, exact: true)
+        case .next:
+            if let i = queue.firstIndex(where: { $0.id == movie.id }), i + 1 < queue.count {
+                open(queue[i + 1], mayResume: false)
+            }
+        }
+    }
+
+    func persist() {
+        guard ready, !scrubbing else { return }
+        savedAt = position
+        library.record(movie, position: position, duration: duration, finished: finished)
+    }
+
+    func background() {
+        userResumed = playing
+        if scrubbing { scrub(to: position / max(duration, 0.001), ended: true) }
+        pause()
+    }
+
+    func foreground() {
+        if userResumed && !finished {
+            playing = true
+            applyRate()
+        }
+        userResumed = false
+    }
+
+    func stop() {
+        guard sessionActive else { return }
+        sessionActive = false
+        pause()
+        ready = false
+        loader?.cancel()
+        seekWorker?.cancel()
+        messageTimer?.cancel()
+        statusToken = nil
+        if let progressToken { player.removeTimeObserver(progressToken) }
+        progressToken = nil
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        observers.removeAll()
+        player.replaceCurrentItem(with: nil)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    func snapshot() {
+        guard ready, !saving else { return }
+        let url = movie.url
+        let time = player.currentTime()
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                try await FrameExporter.savePNG(url: url, time: time)
+                toast("PNG 已保存到相册")
+            } catch { toast(error.localizedDescription) }
+        }
+    }
+
+    private func toast(_ text: String) {
+        messageTimer?.cancel()
+        message = text
+        messageTimer = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.4))
+            if !Task.isCancelled { self?.message = nil }
+        }
+    }
+}
