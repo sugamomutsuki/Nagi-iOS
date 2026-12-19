@@ -35,10 +35,9 @@ struct MovieInfoPanel: View {
 
                 details(rowHeight: rowHeight, compact: wide)
                     .frame(width: width, height: height, alignment: .top)
-                    .glassEffect(.regular.tint(.black.opacity(0.24)),
+                    .glassEffect(.regular,
                                  in: RoundedRectangle(cornerRadius: 32, style: .continuous))
                     .contentShape(RoundedRectangle(cornerRadius: 32, style: .continuous))
-                    .environment(\.colorScheme, .dark)
                     .simultaneousGesture(swipeToClose(wide: wide))
                     .padding(.horizontal, side)
                     .padding(.bottom, wide ? 0 : bottom)
@@ -69,7 +68,7 @@ struct MovieInfoPanel: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 15, weight: .semibold))
                         .frame(width: 35, height: 35)
-                        .background(.white.opacity(0.14), in: Circle())
+                        .glassEffect(.regular.interactive(), in: .circle)
                         .frame(width: 44, height: 44)
                         .contentShape(Circle())
                 }
@@ -87,7 +86,7 @@ struct MovieInfoPanel: View {
                         let row = rows[index]
                         HStack(spacing: 12) {
                             Text(row.label)
-                                .foregroundStyle(.white.opacity(0.78))
+                                .foregroundStyle(.secondary)
                                 .layoutPriority(1)
                             Spacer(minLength: 0)
                             Text(row.value)
@@ -100,7 +99,7 @@ struct MovieInfoPanel: View {
                         .frame(minHeight: rowHeight)
                         .overlay(alignment: .bottom) {
                             if index < rows.count - 1 {
-                                Rectangle().fill(.white.opacity(0.17)).frame(height: 0.5)
+                                Divider()
                             }
                         }
                         .accessibilityElement(children: .combine)
@@ -116,7 +115,7 @@ struct MovieInfoPanel: View {
             }
             .padding(.bottom, compact ? 16 : 20)
         }
-        .foregroundStyle(.white)
+        .foregroundStyle(.primary)
     }
 
     private func swipeToClose(wide: Bool) -> some Gesture {
