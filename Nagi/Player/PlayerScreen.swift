@@ -1,91 +1,122 @@
 import SwiftUI
 import AVFoundation
 
-private enum OverlayPage { case speed, options, info }
+private enum OverlayPage { case captions, speed, options, info }
+
+private struct Jump: Identifiable {
+    let id = UUID()
+    let direction: Int
+    let seconds: Int
+}
 
 struct PlayerScreen: View {
     @ObservedObject var session: PlaybackSession
+    @ObservedObject private var subtitles: SubtitleController
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @AppStorage(NagiKeys.ambient) private var ambient = true
     @AppStorage(NagiKeys.mode) private var mode: EndMode = .stop
     @State private var controls = true
     @State private var popup: OverlayPage?
     @State private var hideTask: Task<Void, Never>?
-    @GestureState private var touchingVolume = false
-    @GestureState private var holding = false
-    @State private var flipped = false
+    @State private var haptics = PlaybackHaptics()
+    @State private var swipe: SeekOrigin?
+    @State private var jump: Jump?
 
-    private var wide: Bool { session.landscape }
-    private var visible: Bool { controls && popup == nil && !session.holding }
-    private var chrome: Bool { visible && !session.scrubbing }
+    init(session: PlaybackSession) {
+        self.session = session
+        self.subtitles = session.subtitles
+    }
+
+    private var chrome: Bool {
+        controls && popup == nil && !session.holding && !session.scrubbing && jump == nil
+    }
+    private var motion: Animation {
+        reduced ? .linear(duration: 0.12) : .easeInOut(duration: 0.22)
+    }
+    private var panelMotion: Animation {
+        reduced ? .linear(duration: 0.14) : .snappy(duration: 0.28, extraBounce: 0.035)
+    }
 
     var body: some View {
-        GeometryReader { geometry in
-            let screen = geometry.size
-            let size = wide ? CGSize(width: screen.height, height: screen.width) : screen
-            content(size)
-                .frame(width: size.width, height: size.height)
-                .rotationEffect(.degrees(wide ? (flipped ? -90 : 90) : 0))
-                .position(x: screen.width * 0.5, y: screen.height * 0.5)
-                .animation(reduceMotion ? nil : .snappy(duration: 0.32), value: wide)
+        PlayerViewport(landscape: session.landscape) { size, insets in
+            content(size, insets: insets)
         }
-        .ignoresSafeArea()
         .background(.black)
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .environment(\.colorScheme, .dark)
         .onAppear {
-            flipped = UIDevice.current.orientation == .landscapeRight
             session.start()
             scheduleHide()
         }
         .onDisappear {
             hideTask?.cancel()
-            session.stop()
+            if !subtitles.isPickingFile { session.stop() }
         }
-        .onChange(of: holding) { _, now in session.hold(now) }
         .onChange(of: phase) { _, now in
-            if now == .inactive { session.finishScrubIfNeeded() }
+            if now == .inactive {
+                session.finishScrubIfNeeded()
+                session.hold(false)
+                swipe = nil
+            }
             if now == .background { session.background() }
             if now == .active { session.foreground() }
         }
-        .onChange(of: session.errorText) { _, message in
-            if message != nil { popup = nil; showControls() }
+        .onChange(of: session.errorText) { _, error in
+            if error != nil { popup = nil; showControls() }
         }
         .onChange(of: session.playing) { _, now in
-            if !now { controls = true }
+            if !now && jump == nil { controls = true }
             scheduleHide()
         }
-        .onChange(of: session.ready) { _, _ in showControls() }
-        .onChange(of: session.scrubbing) { _, _ in showControls() }
+        .onChange(of: session.ready) { _, ready in
+            swipe = nil
+            jump = nil
+            if !ready { popup = nil }
+            showControls()
+        }
+        .onChange(of: session.scrubbing) { _, active in
+            if !active { swipe = nil }
+            scheduleHide()
+        }
         .onChange(of: session.holding) { _, _ in scheduleHide() }
         .onChange(of: popup) { _, _ in scheduleHide() }
-        .onChange(of: touchingVolume) { _, _ in scheduleHide() }
+        .onChange(of: voiceOver) { _, enabled in if enabled { showControls() } }
         .accessibilityAction(.escape) {
-            if popup != nil { popup = nil } else { dismiss() }
+            if popup != nil { closeMenu() } else { dismiss() }
         }
     }
 
-    private func content(_ size: CGSize) -> some View {
-        let side: CGFloat = wide ? max(46, size.width * 0.064) : 15
-        let top: CGFloat = wide ? 15 : max(52, UIApplication.shared.connectedScenes
-            .compactMap { ($0 as? UIWindowScene)?.keyWindow?.safeAreaInsets.top }.max() ?? 55) + 4
+    private func content(_ size: CGSize, insets: UIEdgeInsets) -> some View {
+        let wide = size.width > size.height
+        let side: CGFloat = wide ? max(46, size.width * 0.064, insets.left, insets.right) : 15
+        let top: CGFloat = wide ? max(24, insets.top) : max(52, insets.top) + 4
+        let bottom: CGFloat = wide ? max(24, insets.bottom) : max(35, insets.bottom + 6)
+        let showBar = chrome || session.scrubbing
         return ZStack {
             PlaybackSurface(player: session.player, ambient: ambient)
                 .allowsHitTesting(false)
+            if session.ready {
+                SubtitleOverlay(controller: subtitles, session: session, controlsVisible: showBar)
+                    .allowsHitTesting(false)
+            }
             Color.black.opacity(chrome ? 0.19 : 0)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    if session.errorText == nil {
-                        controls.toggle()
-                        scheduleHide()
-                    }
-                }
-                .simultaneousGesture(pressGesture)
-                .accessibilityHidden(true)
+                .animation(motion, value: chrome)
+                .allowsHitTesting(false)
+            PlaybackGestures(singleTap: {
+                guard session.errorText == nil else { return }
+                jump = nil
+                controls.toggle()
+                scheduleHide()
+            }, doubleTap: doubleTap, drag: { dx, done in
+                pan(dx, width: size.width, ended: done)
+            }, hold: { session.hold($0) })
+            .allowsHitTesting(popup == nil)
+            .accessibilityHidden(true)
+
             if let error = session.errorText {
                 VStack(spacing: 12) {
                     Image(systemName: "film").font(.largeTitle)
@@ -96,218 +127,308 @@ struct PlayerScreen: View {
                 .frame(maxWidth: 340).padding(.horizontal, 30)
             } else if !session.ready {
                 ProgressView().controlSize(.large)
-            } else if chrome {
-                transport(size: size)
+            } else {
+                transport(size: size).revealed(chrome, reduce: reduced)
             }
             VStack(spacing: 0) {
-                if chrome {
-                    topRow
-                }
+                topRow.revealed(chrome, reduce: reduced)
                 Spacer(minLength: 0)
-                if visible && session.ready {
-                    if !session.scrubbing {
-                        actionRow.padding(.bottom, wide ? 10 : 13)
-                    }
-                    TimelineBar(session: session)
+                if session.ready {
+                    actionRow.revealed(chrome, reduce: reduced)
+                        .padding(.bottom, wide ? 12 : 13)
+                    TimelineBar(session: session, haptics: haptics)
+                        .revealed(showBar, reduce: reduced)
+                        .allowsHitTesting(swipe == nil)
                 }
             }
             .padding(.horizontal, side)
             .padding(.top, top)
-            .padding(.bottom, wide ? 17 : 35)
-            if popup == .info {
-                MovieInfoPanel(metadata: session.metadata) { popup = nil }
-            } else if let popup {
-                menu(page: popup, size: size, side: side)
+            .padding(.bottom, bottom)
+            if let swipe {
+                let delta = Int((session.position - swipe.start).rounded())
+                Text((delta >= 0 ? "+" : "−") + String(abs(delta)) + " 秒")
+                    .font(.headline.monospacedDigit())
+                    .padding(.horizontal, 18).padding(.vertical, 10)
+                    .glassEffect(.regular, in: .capsule)
+                    .allowsHitTesting(false)
             }
-            if session.holding || session.message != nil {
-                VStack {
-                    if session.holding {
-                        Label(rateText(session.speed), systemImage: "forward.fill")
-                            .font(.subheadline.bold()).padding(.horizontal, 19).padding(.vertical, 11)
-                            .glassEffect(.regular, in: .capsule)
-                    } else if let message = session.message {
-                        Text(message).font(.callout).multilineTextAlignment(.center)
-                            .padding(.vertical, 10).padding(.horizontal, 16)
-                            .glassEffect(.regular, in: .capsule)
-                            .frame(maxWidth: wide ? 320 : 280)
-                            .padding(.top, wide ? 0 : 55)
-                    }
-                    Spacer()
-                }
-                .padding(.top, top + 3)
-                .allowsHitTesting(false)
+            if let jump {
+                feedback(jump, side: side, bottom: bottom)
             }
+            statusBanner(top: top, wide: wide)
+            menus(size, side: side, bottom: bottom, wide: wide)
         }
         .foregroundStyle(.white)
         .buttonStyle(.plain)
-        .animation(.easeInOut(duration: 0.18), value: chrome)
-        .animation(.easeInOut(duration: 0.16), value: popup)
-        .animation(.easeInOut(duration: 0.14), value: session.holding)
     }
 
-    private var pressGesture: some Gesture {
-        LongPressGesture(minimumDuration: 0.34, maximumDistance: 28)
-            .sequenced(before: DragGesture(minimumDistance: 0))
-            .updating($holding) { value, state, _ in
-                if case .second(true, _) = value { state = true }
+    @ViewBuilder
+    private func feedback(_ jump: Jump, side: CGFloat, bottom: CGFloat) -> some View {
+        ZStack(alignment: .bottom) {
+            SeekFeedback(direction: jump.direction, seconds: jump.seconds, playing: session.playing)
+            if jump.direction != 0 {
+                GeometryReader { box in
+                    Capsule().fill(.white.opacity(0.28))
+                    Capsule().fill(.white)
+                        .frame(width: box.size.width * session.position / max(0.001, session.duration))
+                }
+                .frame(height: 3)
+                .padding(.horizontal, side)
+                .padding(.bottom, bottom)
             }
+        }
+        .allowsHitTesting(false)
+        .id(jump.id)
+        .task(id: jump.id) {
+            do { try await Task.sleep(for: .milliseconds(690)) } catch { return }
+            if self.jump?.id == jump.id { self.jump = nil; scheduleHide() }
+        }
+    }
+
+    private func statusBanner(top: CGFloat, wide: Bool) -> some View {
+        VStack {
+            if session.holding {
+                Label(rateText(session.speed), systemImage: "forward.fill")
+                    .font(.subheadline.bold()).padding(.horizontal, 19).padding(.vertical, 11)
+                    .glassEffect(.regular, in: .capsule)
+            } else if let message = session.message {
+                Text(message).font(.callout).multilineTextAlignment(.center)
+                    .padding(.vertical, 10).padding(.horizontal, 16)
+                    .glassEffect(.regular, in: .capsule)
+                    .frame(maxWidth: wide ? 320 : 280)
+                    .padding(.top, wide ? 0 : 55)
+            }
+            Spacer()
+        }
+        .padding(.top, top + 3)
+        .animation(motion, value: session.holding)
+        .allowsHitTesting(false)
+    }
+
+    private func doubleTap(_ direction: Int) {
+        guard session.ready, !session.scrubbing else { return }
+        hideTask?.cancel()
+        if direction == 0 {
+            jump = Jump(direction: 0, seconds: 0)
+            controls = false
+            session.toggle()
+            return
+        }
+        let before = session.position
+        session.skip(Double(direction) * 10)
+        let moved = abs(session.position - before)
+        guard moved > 0 else { scheduleHide(); return }
+        let previous = jump?.direction == direction ? (jump?.seconds ?? 0) : 0
+        jump = Jump(direction: direction, seconds: previous + max(1, Int(moved.rounded())))
+        controls = false
+        haptics.skip(toEdge: session.position <= 0 || session.position >= session.duration)
+    }
+
+    private func pan(_ dx: CGFloat, width: CGFloat, ended: Bool) {
+        guard session.ready, session.duration > 0, !session.holding else { return }
+        if swipe == nil {
+            guard !ended, !session.scrubbing else { return }
+            swipe = SeekOrigin(start: session.position, duration: session.duration, width: width, onTimeline: false)
+            jump = nil
+            haptics.begin()
+        }
+        guard let initial = swipe else { return }
+        let target = initial.target(dx)
+        haptics.update(target, from: initial, ended: ended)
+        if ended { swipe = nil }
+        session.scrub(to: target / initial.duration, ended: ended)
     }
 
     private var topRow: some View {
         HStack {
-            Button { dismiss() } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 19, weight: .medium))
-                    .frame(width: 42, height: 42)
-                    .glassEffect(.regular.interactive(), in: .circle)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Circle())
-            }
-            .accessibilityLabel("关闭播放器")
+            roundButton("xmark", "关闭播放器", diameter: 44, font: 19) { dismiss() }
             Spacer()
-            HStack(spacing: 8) {
-                SystemVolumeSlider().frame(width: wide ? 133 : 105, height: 36)
-                Image(systemName: "speaker.wave.2.fill").font(.system(size: 16))
+            Button { session.snapshot(); showControls() } label: {
+                Group {
+                    if session.saving { ProgressView() } else { Image(systemName: "camera") }
+                }
+                .font(.system(size: 19, weight: .medium))
+                .frame(width: 44, height: 44)
+                .glassEffect(.regular.interactive(), in: .circle)
             }
-            .padding(.horizontal, 14)
-            .frame(height: 42)
-            .glassEffect(.regular, in: .capsule)
-            .simultaneousGesture(DragGesture(minimumDistance: 0)
-                .updating($touchingVolume) { _, flag, _ in flag = true })
+            .buttonStyle(GlassPress())
+            .accessibilityLabel("截图保存到相册")
+            .disabled(session.saving || !session.ready)
         }
     }
 
     private func transport(size: CGSize) -> some View {
-        let gap = wide ? min(105, max(40, size.width * 0.15 - 70)) : max(14, size.width * 0.085)
-        return HStack(spacing: gap) {
-            roundButton("gobackward.10", "后退 10 秒", large: false) { session.skip(-10) }
-            roundButton(session.playing ? "pause.fill" : "play.fill", session.playing ? "暂停" : "播放", large: true) {
-                session.toggle()
-            }
-            roundButton("goforward.10", "前进 10 秒", large: false) { session.skip(10) }
+        let wide = size.width > size.height
+        let spacing = wide ? min(105, max(24, size.width * 0.153 - 78)) : max(10, min(32, (size.width - 252) / 4))
+        return HStack(spacing: spacing) {
+            roundButton("gobackward.10", "后退 10 秒", diameter: 64, font: 30) { session.skip(-10) }
+            roundButton(session.playing ? "pause.fill" : "play.fill",
+                        session.playing ? "暂停" : "播放", diameter: 92, font: 41) { session.toggle() }
+            roundButton("goforward.10", "前进 10 秒", diameter: 64, font: 30) { session.skip(10) }
         }
-        .offset(y: wide ? -8 : 0)
     }
 
-    private func roundButton(_ symbol: String, _ label: String, large: Bool, action: @escaping () -> Void) -> some View {
-        let diameter: CGFloat = large ? (wide ? 82 : 76) : (wide ? 58 : 54)
-        return Button {
+    private func roundButton(_ symbol: String, _ label: String, diameter: CGFloat,
+                             font: CGFloat, action: @escaping () -> Void) -> some View {
+        Button {
             action()
             showControls()
         } label: {
             Image(systemName: symbol)
-                .font(.system(size: large ? 34 : 25, weight: large ? .bold : .medium))
+                .font(.system(size: font, weight: diameter == 92 ? .bold : .medium))
                 .frame(width: diameter, height: diameter)
                 .contentShape(Circle())
                 .glassEffect(.regular.interactive(), in: .circle)
         }
+        .buttonStyle(GlassPress())
         .accessibilityLabel(label)
     }
 
     private var actionRow: some View {
         HStack(spacing: 0) {
-            Button { session.snapshot(); showControls() } label: {
-                Group {
-                    if session.saving { ProgressView() } else { Image(systemName: "camera") }
-                }
-                .frame(width: 52, height: 44).contentShape(Rectangle())
+            Button { openMenu(.captions) } label: {
+                Image(systemName: subtitles.isEnabled ? "captions.bubble.fill" : "captions.bubble")
+                    .frame(width: 52, height: 44).contentShape(Rectangle())
             }
-            .accessibilityLabel("截图保存到相册")
-            .disabled(session.saving)
-            Button { popup = .speed } label: {
+            .accessibilityLabel("字幕")
+            .accessibilityValue(subtitles.isEnabled ? "开启" : "关闭")
+            Button { openMenu(.speed) } label: {
                 Text(rateText(session.rate)).monospacedDigit()
                     .font(.system(size: 16, weight: .medium))
                     .frame(width: 58, height: 44).contentShape(Rectangle())
             }
             .accessibilityLabel("播放速度 " + rateText(session.rate))
-            Button {
-                if !wide { flipped = UIDevice.current.orientation == .landscapeRight }
-                session.rotate()
-                showControls()
-            } label: {
+            Button { session.rotate(); showControls() } label: {
                 Image(systemName: "rotate.right")
                     .frame(width: 52, height: 44).contentShape(Rectangle())
             }
-            .accessibilityLabel(wide ? "切换竖屏" : "切换横屏")
-            Button { popup = .options } label: {
+            .accessibilityLabel(session.landscape ? "切换竖屏" : "切换横屏")
+            Button { openMenu(.options) } label: {
                 Image(systemName: "ellipsis")
                     .fontWeight(.bold)
                     .frame(width: 48, height: 44).contentShape(Rectangle())
             }
             .accessibilityLabel("更多设置")
         }
+        .buttonStyle(GlassPress(round: false))
         .font(.system(size: 19, weight: .medium))
         .padding(.horizontal, 4)
-        .glassEffect(.regular, in: .capsule)
+        .glassEffect(.regular.interactive(), in: .capsule)
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
-    private func menu(page: OverlayPage, size: CGSize, side: CGFloat) -> some View {
-        let available = max(170, size.height - (wide ? 45 : 155))
+    private func menus(_ size: CGSize, side: CGFloat, bottom: CGFloat, wide: Bool) -> some View {
+        let clearance = bottom + 44 + (wide ? 12 : 13)
+        let available = max(145, size.height - clearance - (wide ? 14 : 62))
         return ZStack(alignment: .bottomTrailing) {
-            Color.black.opacity(0.16).contentShape(Rectangle()).onTapGesture { popup = nil }
-            Group {
-                if page == .speed {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("播放速度").font(.headline)
-                        Grid(horizontalSpacing: 8, verticalSpacing: 8) {
-                            ForEach([[0.5, 0.75, 1.0], [1.25, 1.5, 1.75], [2.0, 2.5, 3.0]], id: \.self) { group in
-                                GridRow {
-                                    ForEach(group, id: \.self) { speed in
-                                        Button {
-                                            session.setRate(speed)
-                                            popup = nil
-                                        } label: {
-                                            Text(rateText(speed)).font(.subheadline.weight(.medium))
-                                                .frame(width: 72, height: 44)
-                                                .background(.white.opacity(speed == session.rate ? 0.26 : 0.08), in: Capsule())
-                                        }
-                                    }
-                                }
+            Color.black.opacity(popup == nil || popup == .info ? 0 : 0.22)
+                .contentShape(Rectangle())
+                .onTapGesture { closeMenu() }
+                .accessibilityHidden(true)
+            if let page = popup, page != .info {
+                let width = min(page == .captions ? 298 : 270, size.width - 2 * side)
+                // Align each transition with the actual button centre in the action capsule.
+                let fromRight: CGFloat = page == .captions ? 188 : (page == .speed ? 133 : 28)
+                let height = min(available, panelHeight(page))
+                let anchor = UnitPoint(x: max(0, (width - fromRight) / (width + side)),
+                                       y: (height - 22) / (height + clearance))
+                ScrollView {
+                    switch page {
+                    case .captions: SubtitlePanel(controller: subtitles, close: closeMenu)
+                    case .speed: speedPanel
+                    case .options: optionsPanel
+                    case .info: EmptyView()
+                    }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(width: width, height: height)
+                .glassEffect(.regular, in: .rect(cornerRadius: 28))
+                .padding(.trailing, side)
+                .padding(.bottom, clearance)
+                .transition(reduced ? .opacity : .scale(scale: 0.16, anchor: anchor).combined(with: .opacity))
+                .zIndex(1)
+            }
+            if popup == .info {
+                MovieInfoPanel(metadata: session.metadata, close: closeMenu)
+                    .transition(.opacity).zIndex(2)
+            }
+        }
+        .allowsHitTesting(popup != nil)
+        .accessibilityHidden(popup == nil)
+    }
+
+    private func panelHeight(_ page: OverlayPage) -> CGFloat {
+        switch page {
+        case .speed: return 224
+        case .options: return 286
+        case .captions: return 360
+        case .info: return 0
+        }
+    }
+
+    private var speedPanel: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("播放速度").font(.headline)
+            Grid(horizontalSpacing: 8, verticalSpacing: 8) {
+                ForEach([[0.5, 0.75, 1.0], [1.25, 1.5, 1.75], [2.0, 2.5, 3.0]], id: \.self) { group in
+                    GridRow {
+                        ForEach(group, id: \.self) { speed in
+                            Button {
+                                session.setRate(speed)
+                                closeMenu()
+                            } label: {
+                                Text(rateText(speed)).font(.subheadline.weight(.medium))
+                                    .frame(width: 72, height: 44)
+                                    .background(.white.opacity(speed == session.rate ? 0.26 : 0.08), in: Capsule())
                             }
+                            .buttonStyle(GlassPress(round: false))
                         }
                     }
-                    .padding(18)
-                } else {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text("播放模式").font(.footnote).foregroundStyle(.secondary)
-                                .padding(.vertical, 8)
-                            ForEach(EndMode.allCases, id: \.self) { choice in
-                                Button {
-                                    mode = choice
-                                    popup = nil
-                                } label: {
-                                    HStack {
-                                        Label(choice.title, systemImage: choice.icon)
-                                        Spacer()
-                                        if mode == choice { Image(systemName: "checkmark").fontWeight(.semibold) }
-                                    }.frame(minHeight: 44).contentShape(Rectangle())
-                                }
-                            }
-                            Divider()
-                            Toggle(isOn: $ambient) {
-                                Label("氛围模式", systemImage: "light.max")
-                            }.frame(minHeight: 52)
-                            Divider()
-                            Button { popup = .info } label: {
-                                HStack {
-                                    Label("影片信息", systemImage: "info.circle")
-                                    Spacer()
-                                    Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.secondary)
-                                }.frame(minHeight: 45).contentShape(Rectangle())
-                            }
-                        }.padding(.horizontal, 18).padding(.vertical, 10)
-                    }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .frame(width: min(270, size.width - side * 2), height: min(291, available))
                 }
             }
-            .glassEffect(.regular.tint(.black.opacity(0.24)), in: .rect(cornerRadius: 28))
-            .padding(.trailing, side)
-            .padding(.bottom, wide ? 22 : 38)
-            .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottomTrailing)))
         }
+        .padding(.vertical, 18)
+        .frame(maxWidth: .infinity)
+    }
+
+    private var optionsPanel: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("播放模式").font(.footnote).foregroundStyle(.secondary)
+                .padding(.vertical, 8)
+            ForEach(EndMode.allCases, id: \.self) { choice in
+                Button {
+                    mode = choice
+                    closeMenu()
+                } label: {
+                    HStack {
+                        Label(choice.title, systemImage: choice.icon)
+                        Spacer()
+                        if mode == choice { Image(systemName: "checkmark").fontWeight(.semibold) }
+                    }.frame(minHeight: 44).contentShape(Rectangle())
+                }
+            }
+            Divider()
+            Toggle(isOn: $ambient) { Label("氛围模式", systemImage: "light.max") }
+                .frame(minHeight: 52)
+            Divider()
+            Button { openMenu(.info) } label: {
+                HStack {
+                    Label("影片信息", systemImage: "info.circle")
+                    Spacer()
+                    Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                }.frame(minHeight: 45).contentShape(Rectangle())
+            }
+        }
+        .padding(.horizontal, 18).padding(.vertical, 10)
+    }
+
+    private func openMenu(_ page: OverlayPage) {
+        withAnimation(panelMotion) { popup = page }
+    }
+
+    private func closeMenu() {
+        withAnimation(panelMotion) { popup = nil }
+        showControls()
     }
 
     private func showControls() {
@@ -317,67 +438,22 @@ struct PlayerScreen: View {
 
     private func scheduleHide() {
         hideTask?.cancel()
-        guard controls, session.playing, session.ready, !session.scrubbing, !session.holding,
-              popup == nil, !touchingVolume, !voiceOver else { return }
-        hideTask = Task {
-            try? await Task.sleep(for: .seconds(3.2))
-            if !Task.isCancelled { controls = false }
+        guard controls, session.playing, !session.scrubbing, !session.holding, jump == nil,
+              popup == nil, !voiceOver, session.ready else { return }
+        hideTask = Task { @MainActor in
+            do { try await Task.sleep(for: .seconds(3.2)) } catch { return }
+            controls = false
         }
     }
 }
 
-private struct TimelineBar: View {
-    @ObservedObject var session: PlaybackSession
-    @AppStorage(NagiKeys.remaining) private var remaining = true
-    @GestureState private var dragging = false
-
-    var body: some View {
-        HStack(spacing: 9) {
-            Text(clock(session.position)).layoutPriority(1)
-            GeometryReader { proxy in
-                let width = max(1, proxy.size.width)
-                let fraction = min(1, max(0, session.position / max(session.duration, 0.001)))
-                ZStack(alignment: .leading) {
-                    Capsule().fill(.white.opacity(0.32))
-                    Capsule().fill(.white).frame(width: width * CGFloat(fraction))
-                }
-                .frame(height: session.scrubbing ? 11 : 7)
-                .frame(maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
-                    .updating($dragging) { _, flag, _ in flag = true }
-                    .onChanged { session.scrub(to: Double($0.location.x / width), ended: false) }
-                    .onEnded { session.scrub(to: Double($0.location.x / width), ended: true) })
-            }
-            .frame(height: 44)
-            .onChange(of: dragging) { _, active in
-                // System gestures may cancel a drag without dispatching onEnded.
-                if !active { session.finishScrubIfNeeded() }
-            }
-            .accessibilityElement()
-            .accessibilityLabel("播放进度")
-            .accessibilityValue(clock(session.position))
-            .accessibilityAdjustableAction { direction in
-                session.skip(direction == .increment ? 10 : -10)
-            }
-            Button { remaining.toggle() } label: {
-                Text(remaining ? "−" + clock(session.duration - session.position) : clock(session.duration))
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .layoutPriority(1)
-            .accessibilityHint("切换剩余时间和总时长")
-        }
-        .font(.system(size: 14, weight: .medium).monospacedDigit())
-        .lineLimit(1)
-        .minimumScaleFactor(0.8)
-        .padding(.horizontal, 15)
-        .glassEffect(.regular, in: .capsule)
-    }
-
-    private func clock(_ time: Double) -> String {
-        let value = Int(max(0, time.isFinite ? time : 0))
-        let tail = String(format: "%02d:%02d", (value / 60) % 60, value % 60)
-        return session.duration < 3600 ? tail : "\(value / 3600):" + tail
+private extension View {
+    // Keep controls mounted so a tap can reverse an in-flight transition without a flash.
+    func revealed(_ visible: Bool, reduce: Bool) -> some View {
+        self.opacity(visible ? 1 : 0)
+            .scaleEffect(visible || reduce ? 1 : 0.965)
+            .allowsHitTesting(visible)
+            .accessibilityHidden(!visible)
+            .animation(.easeInOut(duration: reduce ? 0.12 : 0.23), value: visible)
     }
 }

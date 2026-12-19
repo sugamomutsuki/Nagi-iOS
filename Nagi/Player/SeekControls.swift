@@ -1,0 +1,168 @@
+import SwiftUI
+import UIKit
+
+/// All input is a displacement from the starting position. Never seek to the touch coordinate.
+struct SeekOrigin {
+    let start: Double
+    let duration: Double
+    let width: CGFloat
+    let onTimeline: Bool
+
+    func target(_ translation: CGFloat) -> Double {
+        let span = onTimeline ? duration : min(duration, 90, max(30, duration * 0.08))
+        return min(duration, max(0, start + Double(translation / max(1, width)) * span))
+    }
+}
+
+@MainActor
+final class PlaybackHaptics {
+    private let impact = UIImpactFeedbackGenerator(style: .light)
+    private let edge = UIImpactFeedbackGenerator(style: .medium)
+    private let tick = UISelectionFeedbackGenerator()
+    private var lastTick: TimeInterval = 0
+    private var lastBucket = 0
+    private var atEdge = false
+
+    private var enabled: Bool { UserDefaults.standard.bool(forKey: NagiKeys.haptics) }
+
+    func skip(toEdge: Bool) {
+        guard enabled else { return }
+        if toEdge { edge.impactOccurred() } else { impact.impactOccurred() }
+    }
+
+    func begin() {
+        lastBucket = 0
+        atEdge = false
+        lastTick = ProcessInfo.processInfo.systemUptime
+        guard enabled else { return }
+        impact.impactOccurred(intensity: 0.62)
+        tick.prepare()
+    }
+
+    func update(_ seconds: Double, from origin: SeekOrigin, ended: Bool) {
+        guard enabled else { return }
+        let boundary = seconds <= 0 || seconds >= origin.duration
+        let now = ProcessInfo.processInfo.systemUptime
+        let bucket = Int((seconds - origin.start) / 10)
+        if boundary && !atEdge {
+            edge.impactOccurred()
+            lastTick = now
+        } else if ended && !boundary {
+            impact.impactOccurred(intensity: 0.75)
+        } else if !boundary && bucket != lastBucket && now - lastTick >= 0.115 {
+            tick.selectionChanged()
+            tick.prepare()
+            lastTick = now
+        }
+        atEdge = boundary
+        lastBucket = bucket
+    }
+}
+
+struct GlassPress: ButtonStyle {
+    var round = true
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed
+        configuration.label
+            .background {
+                if round {
+                    Circle().fill(.white.opacity(pressed ? 0.17 : 0))
+                } else {
+                    Capsule().fill(.white.opacity(pressed ? 0.19 : 0))
+                }
+            }
+            .scaleEffect(pressed && !reduced ? 1.065 : 1)
+            .animation(reduced ? .linear(duration: 0.12) : .snappy(duration: 0.21), value: pressed)
+    }
+}
+
+struct TimelineBar: View {
+    @ObservedObject var session: PlaybackSession
+    let haptics: PlaybackHaptics
+    @AppStorage(NagiKeys.remaining) private var remaining = true
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @GestureState private var dragging = false
+    @State private var origin: SeekOrigin?
+    @State private var highlight: CGFloat = 0.5
+
+    var body: some View {
+        GeometryReader { box in
+            let active = session.scrubbing
+            HStack(spacing: 10) {
+                Text(clock(session.position)).layoutPriority(1)
+                Capsule().fill(.white.opacity(0.34))
+                    .overlay(alignment: .leading) {
+                        GeometryReader { track in
+                            Capsule().fill(.white)
+                                .frame(width: track.size.width * min(1, max(0, session.position / max(0.001, session.duration))))
+                        }
+                    }
+                    .frame(height: active ? 11 : 7)
+                    .accessibilityElement()
+                    .accessibilityLabel("播放进度")
+                    .accessibilityValue(clock(session.position))
+                    .accessibilityAdjustableAction { direction in
+                        session.skip(direction == .increment ? 10 : -10)
+                    }
+                Text(remaining ? "−" + clock(session.duration - session.position) : clock(session.duration))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                    .onTapGesture { remaining.toggle() }
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityHint("切换剩余时间和总时长")
+                    .layoutPriority(1)
+            }
+            .font(.system(size: 14, weight: .medium).monospacedDigit())
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .padding(.horizontal, 15)
+            .frame(width: box.size.width, height: 44)
+            .glassEffect(.regular.interactive(), in: .capsule)
+            .overlay {
+                Capsule().fill(RadialGradient(colors: [.white.opacity(0.25), .clear],
+                    center: UnitPoint(x: highlight, y: 0.5), startRadius: 0, endRadius: 86))
+                    .opacity(origin == nil ? 0 : 1).allowsHitTesting(false)
+            }
+            .scaleEffect(x: active && !reduced ? 1.022 : 1, y: active && !reduced ? 1.105 : 1)
+            .offset(y: active && !reduced ? -3 : 0)
+            .animation(reduced ? nil : .snappy(duration: 0.23), value: active)
+            .contentShape(Capsule())
+            .highPriorityGesture(DragGesture(minimumDistance: 4, coordinateSpace: .local)
+                .updating($dragging) { _, state, _ in state = true }
+                .onChanged { move($0, width: box.size.width, ended: false) }
+                .onEnded { move($0, width: box.size.width, ended: true) })
+            .onChange(of: dragging) { _, down in
+                if !down, origin != nil {
+                    origin = nil
+                    session.finishScrubIfNeeded()
+                }
+            }
+            .onChange(of: session.scrubbing) { _, active in if !active { origin = nil } }
+        }
+        .frame(height: 44)
+    }
+
+    private func move(_ drag: DragGesture.Value, width: CGFloat, ended: Bool) {
+        guard session.ready, session.duration > 0 else { return }
+        if origin == nil {
+            guard !session.scrubbing, abs(drag.translation.width) > abs(drag.translation.height) else { return }
+            // Reserve the two time labels, while allowing the entire capsule to accept a pan.
+            origin = SeekOrigin(start: session.position, duration: session.duration,
+                                width: max(width * 0.5, width - (session.duration >= 3600 ? 160 : 136)), onTimeline: true)
+            haptics.begin()
+        }
+        guard let initial = origin else { return }
+        highlight = min(1, max(0, drag.location.x / max(width, 1)))
+        let target = initial.target(drag.translation.width)
+        haptics.update(target, from: initial, ended: ended)
+        if ended { origin = nil }
+        session.scrub(to: target / initial.duration, ended: ended)
+    }
+
+    private func clock(_ time: Double) -> String {
+        let value = Int(max(0, time.isFinite ? time : 0))
+        let tail = String(format: "%02d:%02d", (value / 60) % 60, value % 60)
+        return session.duration < 3600 ? tail : "\(value / 3600):" + tail
+    }
+}

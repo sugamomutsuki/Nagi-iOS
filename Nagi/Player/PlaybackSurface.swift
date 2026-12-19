@@ -1,7 +1,6 @@
 import AVFoundation
 import CoreImage
 import CoreVideo
-import MediaPlayer
 import SwiftUI
 import UIKit
 
@@ -27,7 +26,10 @@ struct PlaybackSurface: UIViewRepresentable {
 
 final class MovieCanvas: UIView {
     private let video = AVPlayerLayer()
-    private let glow = CALayer()
+    // Each bar samples its own strip of the same tiny, diffused color map.
+    private let nearEdge = CALayer()
+    private let farEdge = CALayer()
+    private let falloff = CAGradientLayer()
     private var ambient = false
     private var itemObservation: NSKeyValueObservation?
     private var sizeObservation: NSKeyValueObservation?
@@ -45,9 +47,14 @@ final class MovieCanvas: UIView {
         backgroundColor = .black
         clipsToBounds = true
         isUserInteractionEnabled = false
-        glow.opacity = 0.62
-        glow.magnificationFilter = .linear
-        layer.addSublayer(glow)
+        for edge in [nearEdge, farEdge] {
+            edge.magnificationFilter = .linear
+            layer.addSublayer(edge)
+        }
+        let outside = UIColor.black.withAlphaComponent(0.60).cgColor
+        let inside = UIColor.black.withAlphaComponent(0.14).cgColor
+        falloff.colors = [outside, inside, inside, outside]
+        layer.addSublayer(falloff)
         video.videoGravity = .resizeAspect
         layer.addSublayer(video)
         for notification in [UIApplication.didEnterBackgroundNotification, UIApplication.didBecomeActiveNotification] {
@@ -94,11 +101,43 @@ final class MovieCanvas: UIView {
         let size = observedItem?.presentationSize ?? .zero
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        glow.frame = bounds
         video.frame = size.width > 0 && size.height > 0 && !bounds.isEmpty
             ? AVMakeRect(aspectRatio: size, insideRect: bounds) : bounds
+        layoutEdges(around: video.frame)
         CATransaction.commit()
         refreshVisibility()
+    }
+
+    private func layoutEdges(around picture: CGRect) {
+        let sides = bounds.width - picture.width > 1
+        let length = sides ? bounds.width : bounds.height
+        let space = sides ? bounds.width - picture.width : bounds.height - picture.height
+        let depth = max(0, space * 0.5)
+        let fraction = min(0.5, depth / max(1, length))
+        falloff.frame = bounds
+        falloff.startPoint = .zero
+        falloff.endPoint = sides ? CGPoint(x: 1, y: 0) : CGPoint(x: 0, y: 1)
+        falloff.locations = [0, NSNumber(value: Double(fraction)), NSNumber(value: Double(1 - fraction)), 1]
+
+        // Mirror only the outer bands. The first few percent often contain encoded
+        // black pixels. Taking samples slightly inboard preserves the scene colors.
+        for edge in [nearEdge, farEdge] {
+            let first = edge === nearEdge
+            let start: CGFloat = first ? 0.05 : 0.79
+            if sides {
+                edge.bounds = CGRect(x: 0, y: 0, width: depth, height: bounds.height)
+                edge.position = CGPoint(x: first ? bounds.minX + depth / 2 : bounds.maxX - depth / 2,
+                                        y: bounds.midY)
+                edge.contentsRect = CGRect(x: start, y: 0, width: 0.16, height: 1)
+                edge.setAffineTransform(CGAffineTransform(scaleX: -1, y: 1))
+            } else {
+                edge.bounds = CGRect(x: 0, y: 0, width: bounds.width, height: depth)
+                edge.position = CGPoint(x: bounds.midX,
+                                        y: first ? bounds.minY + depth / 2 : bounds.maxY - depth / 2)
+                edge.contentsRect = CGRect(x: 0, y: start, width: 1, height: 0.16)
+                edge.setAffineTransform(CGAffineTransform(scaleX: 1, y: -1))
+            }
+        }
     }
 
     @objc private func activityChanged(_ notification: Notification) {
@@ -122,6 +161,7 @@ final class MovieCanvas: UIView {
             let transform = try? await track?.load(.preferredTransform)
             guard !Task.isCancelled, let self, let tap, self.output === tap else { return }
             self.orientation = transform ?? .identity
+            self.orientationTask = nil
             self.requestSample()
         }
         // The media clock stops while paused, unlike a display link running at screen refresh rate.
@@ -143,11 +183,17 @@ final class MovieCanvas: UIView {
         rendering = false
         orientation = .identity
         lastFrame = 0
-        glow.removeAllAnimations()
-        glow.contents = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for edge in [nearEdge, farEdge] {
+            edge.removeAllAnimations()
+            edge.contents = nil
+        }
+        CATransaction.commit()
     }
 
     private func requestSample() {
+        guard output != nil, orientationTask == nil else { return }
         // Coalesce time jumps while scrubbing. AVPlayerLayer still updates on every completed seek.
         pausedSample?.cancel()
         if video.player?.rate == 0 {
@@ -174,20 +220,25 @@ final class MovieCanvas: UIView {
         guard let pixels = newFrame ?? (paused ? video.displayedReadOnlyPixelBuffer() : nil) else { return }
         rendering = true
         lastFrame = now
-        let size = bounds.size
         let transform = orientation
         Task { [weak self, weak tap] in
             let image = await Task.detached(priority: .utility) {
-                AmbientImage.render(pixels, size: size, transform: transform)
+                AmbientImage.render(pixels, transform: transform)
             }.value
             guard let self, let tap, self.output === tap else { return }
             self.rendering = false
             guard let image else { return }
-            let transition = CATransition()
-            transition.type = .fade
-            transition.duration = interval
-            self.glow.add(transition, forKey: "colorFade")
-            self.glow.contents = image
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for edge in [self.nearEdge, self.farEdge] {
+                let transition = CATransition()
+                transition.type = .fade
+                transition.duration = max(0.18, interval)
+                transition.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                edge.add(transition, forKey: "colorFade")
+                edge.contents = image
+            }
+            CATransaction.commit()
         }
     }
 }
@@ -195,53 +246,27 @@ final class MovieCanvas: UIView {
 private enum AmbientImage {
     private static let context = CIContext(options: [.cacheIntermediates: false])
 
-    static func render(_ pixels: CVReadOnlyPixelBuffer, size: CGSize, transform t: CGAffineTransform) -> CGImage? {
+    static func render(_ pixels: CVReadOnlyPixelBuffer, transform t: CGAffineTransform) -> CGImage? {
         pixels.withUnsafeBuffer { buffer in
             // Core Image uses Y-up coordinates. Recenter the track after rotating or mirroring it.
             let frame = CIImage(cvPixelBuffer: buffer).transformed(by:
                 CGAffineTransform(a: t.a, b: -t.b, c: -t.c, d: t.d, tx: 0, ty: 0))
             let source = frame.extent
             guard !source.isEmpty else { return nil }
-            let scale = 112 / max(size.width, size.height)
-            let target = CGRect(x: 0, y: 0, width: round(size.width * scale), height: round(size.height * scale))
-            let fit = min(target.width / source.width, target.height / source.height)
-            let tiny = frame.transformed(by: CGAffineTransform(a: fit, b: 0, c: 0, d: fit,
-                tx: target.midX - source.midX * fit, ty: target.midY - source.midY * fit))
-            // Extend the nearest edge colors into the bars, then diffuse them on a tiny canvas.
+            // Normalize by axis so the color regions stay distinct even for very
+            // wide or tall videos. Blurring happens after scaling, independent of
+            // the source resolution. A single texture survives screen rotation.
+            let target = CGRect(x: 0, y: 0, width: 88, height: 88)
+            let sx = target.width / source.width
+            let sy = target.height / source.height
+            let tiny = frame.transformed(by: CGAffineTransform(a: sx, b: 0, c: 0, d: sy,
+                tx: -source.minX * sx, ty: -source.minY * sy))
             let light = tiny.clampedToExtent()
-                .applyingGaussianBlur(sigma: 8)
+                .applyingGaussianBlur(sigma: 6.5)
                 .cropped(to: target)
-                .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.22])
+                .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.55])
+                .applyingFilter("CIExposureAdjust", parameters: ["inputEV": 0.20])
             return context.createCGImage(light, from: target)
         }
     }
-}
-
-/// MPVolumeView keeps the hardware buttons, audio route and software slider in sync.
-struct SystemVolumeSlider: UIViewRepresentable {
-    func makeUIView(context: Context) -> MPVolumeView {
-        let view = MPVolumeView(frame: .zero)
-        view.showsRouteButton = false
-        view.showsVolumeSlider = true
-        view.backgroundColor = .clear
-        view.tintColor = .white
-        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        view.setMinimumVolumeSliderImage(track(.white), for: .normal)
-        view.setMaximumVolumeSliderImage(track(UIColor.white.withAlphaComponent(0.32)), for: .normal)
-        view.setVolumeThumbImage(UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).image { context in
-            UIColor.white.setFill()
-            context.cgContext.fillEllipse(in: CGRect(x: 0, y: 0, width: 8, height: 8))
-        }, for: .normal)
-        return view
-    }
-
-    private func track(_ color: UIColor) -> UIImage {
-        let rect = CGRect(x: 0, y: 0, width: 9, height: 7)
-        return UIGraphicsImageRenderer(size: rect.size).image { _ in
-            color.setFill()
-            UIBezierPath(roundedRect: rect, cornerRadius: 3.5).fill()
-        }.resizableImage(withCapInsets: UIEdgeInsets(top: 0, left: 4, bottom: 0, right: 4), resizingMode: .stretch)
-    }
-
-    func updateUIView(_ view: MPVolumeView, context: Context) {}
 }

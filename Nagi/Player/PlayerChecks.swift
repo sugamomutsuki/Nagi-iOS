@@ -69,6 +69,14 @@ private func checkFolders(_ library: VideoLibrary, video: URL) async throws -> [
           mounted.count == 1, library.find("Forest").first?.rootID == mounted.id else {
         throw CheckError("Separate folder mount or search failed")
     }
+    let rootVideo = documents.appendingPathComponent("Winter.mp4")
+    try files.copyItem(at: first, to: rootVideo)
+    await library.waitForRefresh()
+    guard library.homeFolders.contains(where: { $0.name == "Films" && !library.isMount($0.id) }),
+          library.homeFolders.contains(where: { $0.id == mounted.id && library.isMount($0.id) }),
+          !library.homeFolders.contains(where: \.isLocalRoot), library.homeVideos.map(\.name) == ["Winter"] else {
+        throw CheckError("Home did not combine local contents and independent mounts")
+    }
     let restored = VideoLibrary()
     await restored.waitForRefresh()
     guard restored.roots.first(where: \.isLocalRoot)?.id == local.id,
@@ -103,13 +111,38 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         let video = try await SimulatorProbe.run()
         let films = try await checkFolders(library, video: video)
         let one = films[0]
+        let timeline = SeekOrigin(start: 60, duration: 240, width: 600, onTimeline: true)
+        let swipe = SeekOrigin(start: 60, duration: 240, width: 600, onTimeline: false)
+        guard timeline.target(0) == 60, timeline.target(30) == 72, timeline.target(-30) == 48,
+              timeline.target(-600) == 0, timeline.target(600) == 240,
+              swipe.target(120) == 66, swipe.target(-120) == 54 else {
+            throw CheckError("Relative seek mapping or boundary clamp failed")
+        }
+        try await Task.sleep(for: .milliseconds(500))
+        signal("library", "ready")
+        try await checkSubtitles(SubtitleController(), item: AVPlayerItem(url: one.url), movie: one)
+        let time = CMTime(value: 2, timescale: 1)
+        let caption = SubtitleSnapshot(text: "你好\nこんにちは", style: SubtitleStyle())
+        let plain = try await FrameExporter.pngData(url: one.url, time: time)
+        let overlaid = try await FrameExporter.pngData(url: one.url, time: time, caption: caption)
+        guard let frame = UIImage(data: overlaid)?.cgImage, frame.width == 640, frame.height == 360,
+              plain != overlaid else { throw CheckError("Subtitle PNG resolution or overlay failed") }
+        try await Task.sleep(for: .seconds(1))
         library.record(one, position: 1.25, duration: 8, finished: false)
         let player = PlaybackSession(one, queue: films, library: library)
         present(player)
         try await waitFor("Autoplay or resume failed") { player.ready && player.player.currentTime().seconds > 1.1 }
         player.pause()
         guard player.landscape else { throw CheckError("Aspect orientation failed") }
+        func windowIsWide() -> Bool {
+            guard let window = UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first else { return false }
+            return window.bounds.width > window.bounds.height
+        }
+        try await Task.sleep(for: .milliseconds(1100))
+        let beganWide = windowIsWide()
         player.rotate()
+        try await Task.sleep(for: .milliseconds(950))
+        let wentTall = !windowIsWide()
         guard !player.landscape else { throw CheckError("Portrait failed") }
         player.rotate()
         player.scrub(to: 0.3, ended: false)
@@ -121,6 +154,7 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         }
         guard !player.playing && !player.scrubbing && player.landscape else { throw CheckError("Scrub changed play state") }
         try await Task.sleep(for: .milliseconds(900))
+        let nativeRotation = beganWide && wentTall && windowIsWide()
         signal("ready", "1")
         try await Task.sleep(for: .seconds(4))
         guard abs(VideoLibrary().resumeTime(for: one) - 4) < 0.1 else { throw CheckError("History persistence failed") }
@@ -140,9 +174,9 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         player.scrub(to: 0.94, ended: true)
         try await waitFor("Pause at end failed") { player.finished && !player.playing }
         guard library.recent.count == 2, library.resumeTime(for: one) == 0 else { throw CheckError("Completion history failed") }
-        signal("probe","PASS • media metadata, original PNG, UIKit picker configuration and callbacks, Documents discovery and refresh, local identity, duplicate prevention, bookmark restore, unmount, search, history, playback, orientation, seek preview, speed, loop, next, stop")
+        signal("probe","PASS • native scene rotation=\(nativeRotation), relative seek, subtitle parsing, matching, bilingual display, offset, memory, manual import, original and subtitled PNG, home contents, media metadata, UIKit picker configuration and callbacks, Documents discovery and refresh, local identity, duplicate prevention, bookmark restore, unmount, search, history, playback, orientation, seek preview, speed, loop, next, stop")
     } catch {
-        signal("probe","FAIL • " + error.localizedDescription)
+        signal("probe","FAIL • " + error.localizedDescription + " " + String(describing: error))
     }
 }
 #endif

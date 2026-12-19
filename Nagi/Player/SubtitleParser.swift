@@ -1,0 +1,215 @@
+import Foundation
+import CoreFoundation
+
+struct SubtitleCue: Sendable {
+    let start: Double
+    let end: Double
+    let text: String
+}
+
+private enum SubtitleReadError: LocalizedError {
+    case oversized, invalid
+
+    var errorDescription: String? {
+        switch self {
+        case .oversized: "字幕文件过大，请选择不超过 16 MB 的文本字幕。"
+        case .invalid: "未找到可用字幕，请检查文件格式、时间码或字符编码。"
+        }
+    }
+}
+
+struct SubtitleScript: Sendable {
+    let cues: [SubtitleCue]
+    // A long cue may still be active after one or more shorter cues have ended.
+    private let latestEnd: [Double]
+
+    private init(_ entries: [SubtitleCue]) {
+        let sorted = entries.sorted { $0.start < $1.start }
+        var maximum = 0.0
+        latestEnd = sorted.map { cue in
+            maximum = max(maximum, cue.end)
+            return maximum
+        }
+        cues = sorted
+    }
+
+    func text(at seconds: Double) -> String? {
+        guard seconds.isFinite, seconds >= 0 else { return nil }
+        var low = 0, high = cues.count
+        while low < high {
+            let middle = low + (high - low) / 2
+            if cues[middle].start <= seconds { low = middle + 1 }
+            else { high = middle }
+        }
+        var active = [String]()
+        while low > 0 && latestEnd[low - 1] > seconds && active.count < 12 {
+            low -= 1
+            if cues[low].end > seconds { active.append(cues[low].text) }
+        }
+        return active.isEmpty ? nil : active.reversed().joined(separator: "\n")
+    }
+
+    static func parse(data: Data, `extension` ext: String) throws -> SubtitleScript {
+        guard data.count <= 16 * 1024 * 1024 else { throw SubtitleReadError.oversized }
+        guard let content = decode(data), !content.contains("\0") else { throw SubtitleReadError.invalid }
+        let lines = content.trimmingCharacters(in: CharacterSet(charactersIn: "\u{feff}"))
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var reader = SubtitleReader()
+        let isASS: Bool
+        switch ext.lowercased() {
+        case "srt", "vtt": isASS = false
+        case "ass", "ssa": isASS = true
+        default: throw SubtitleReadError.invalid
+        }
+        // Stream individual lines rather than allocating an array for every empty line.
+        var rejected = false
+        lines.enumerateLines { line, stop in
+            if line.utf8.count > 65_536 || reader.cues.count > 150_000 {
+                rejected = true
+                stop = true
+                return
+            }
+            if isASS { reader.assLine(line) }
+            else { reader.timedLine(line) }
+        }
+        if rejected { throw SubtitleReadError.oversized }
+        reader.finishCue()
+        guard !reader.cues.isEmpty else { throw SubtitleReadError.invalid }
+        return SubtitleScript(reader.cues)
+    }
+
+    private static func decode(_ data: Data) -> String? {
+        if data.starts(with: [0xff, 0xfe, 0, 0]) || data.starts(with: [0, 0, 0xfe, 0xff]) {
+            return String(data: data, encoding: .utf32)
+        }
+        if data.starts(with: [0xff, 0xfe]) || data.starts(with: [0xfe, 0xff]) {
+            return String(data: data, encoding: .utf16)
+        }
+        // Detect BOM-less UTF-16 from the ASCII timestamps and separators.
+        let sample = data.prefix(256)
+        if sample.contains(0) {
+            var even = 0, odd = 0
+            for (index, value) in sample.enumerated() where value == 0 {
+                if index.isMultiple(of: 2) { even += 1 } else { odd += 1 }
+            }
+            return String(data: data, encoding: odd > even ? .utf16LittleEndian : .utf16BigEndian)
+        }
+        if let text = String(data: data, encoding: .utf8) { return text }
+        let gb = CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        return String(data: data, encoding: String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(gb)))
+    }
+}
+
+private struct SubtitleReader {
+    var cues = [SubtitleCue]()
+    private var time: (start: Double, end: Double)?
+    private var body = [String]()
+    private var startColumn = 1, endColumn = 2, textColumn = 9
+
+    static func seconds(_ value: String) -> Double? {
+        let parts = value.trimmingCharacters(in: .whitespaces).split(separator: ":", omittingEmptySubsequences: false)
+        guard (2...3).contains(parts.count),
+              let minutes = Int(parts[parts.count - 2]), minutes >= 0, minutes < 60,
+              let seconds = Double(parts[parts.count - 1].replacingOccurrences(of: ",", with: ".")),
+              seconds.isFinite, seconds >= 0, seconds < 60 else { return nil }
+        let hours: Int? = parts.count == 3 ? Int(parts[0]) : 0
+        guard let hours, hours >= 0, hours < 100_000 else { return nil }
+        return Double(hours * 3600 + minutes * 60) + seconds
+    }
+
+    mutating func timedLine(_ line: String) {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { finishCue(); return }
+        if let arrow = trimmed.range(of: "-->") {
+            // VTT cue settings such as "align:start" follow the ending timestamp.
+            finishCue()
+            guard let start = Self.seconds(String(trimmed[..<arrow.lowerBound])),
+                  let ending = trimmed[arrow.upperBound...].split(whereSeparator: { $0.isWhitespace }).first,
+                  let end = Self.seconds(String(ending)), end > start else { return }
+            time = (start, end)
+        } else if time != nil && body.count < 64 {
+            body.append(trimmed)
+        }
+    }
+
+    mutating func finishCue() {
+        guard let time else { return }
+        let text = Self.clean(body.joined(separator: "\n"))
+        if !text.isEmpty { cues.append(SubtitleCue(start: time.start, end: time.end, text: text)) }
+        self.time = nil
+        body.removeAll(keepingCapacity: true)
+    }
+
+    mutating func assLine(_ line: String) {
+        guard let colon = line.firstIndex(of: ":") else { return }
+        let value = line[line.index(after: colon)...]
+        switch line[..<colon].trimmingCharacters(in: .whitespaces).lowercased() {
+        case "format":
+            let fields = value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            if let start = fields.firstIndex(of: "start"), let end = fields.firstIndex(of: "end"),
+               let text = fields.firstIndex(of: "text"), text > max(start, end) {
+                (startColumn, endColumn, textColumn) = (start, end, text)
+            }
+        case "dialogue":
+            // Split just the metadata columns so commas in the dialogue remain intact.
+            let fields = value.split(separator: ",", maxSplits: textColumn, omittingEmptySubsequences: false)
+            guard fields.count > textColumn,
+                  let start = Self.seconds(String(fields[startColumn])),
+                  let end = Self.seconds(String(fields[endColumn])), end > start else { return }
+            let text = Self.clean(String(fields[textColumn]))
+                .replacingOccurrences(of: #"\N"#, with: "\n")
+                .replacingOccurrences(of: #"\n"#, with: "\n")
+                .replacingOccurrences(of: #"\h"#, with: "\u{00a0}")
+            if !text.isEmpty { cues.append(SubtitleCue(start: start, end: end, text: text)) }
+        default: break
+        }
+    }
+
+    private static let tags = try? NSRegularExpression(pattern: #"\{\\[^{}]*\}|</?[a-zA-Z0-9][^<>]*>"#)
+
+    private static func clean(_ source: String) -> String {
+        var text = source
+        if let tags, source.contains("{") || source.contains("<") {
+            text = tags.stringByReplacingMatches(in: source, range: NSRange(source.startIndex..., in: source), withTemplate: "")
+        }
+        if text.contains("&") {
+            for (entity, value) in [("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", " "), ("&quot;", "\""),
+                                    ("&apos;", "'"), ("&#39;", "'"), ("&amp;", "&")] {
+                text = text.replacingOccurrences(of: entity, with: value)
+            }
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+#if DEBUG && targetEnvironment(simulator)
+func checkSubtitleParser() throws {
+    let srt = "\u{feff}1\r\n00:00:01,250 --> 00:00:05,000\r\n<i>你好</i>\r\n\r\n2\r\n00:00:02,000 --> 00:00:03,000\r\nHello"
+    let script = try SubtitleScript.parse(data: Data(srt.utf8), extension: "SRT")
+    guard script.text(at: 1.249) == nil, script.text(at: 1.25) == "你好", script.text(at: 4) == "你好",
+          script.text(at: 2) == "你好\nHello", script.text(at: 5) == nil else { throw SubtitleReadError.invalid }
+
+    let vtt = "WEBVTT\n\n1\n00:01.000 --> 00:03.500 align:start\n<v Tom>Hi &amp; bye</v>"
+    guard let bytes = vtt.data(using: .utf16),
+          try SubtitleScript.parse(data: bytes, extension: "vtt").text(at: 2) == "Hi & bye" else {
+        throw SubtitleReadError.invalid
+    }
+    let ass = #"""
+    [Events]
+    Format: Layer, Start, End, Text
+    Dialogue: 0,0:00:00.10,0:00:02.00,{\an8}早安\NGood morning, Nagi
+    """#
+    for ext in ["ass", "ssa"] {
+        let parsed = try SubtitleScript.parse(data: Data(ass.utf8), extension: ext)
+        guard parsed.text(at: 0.1) == "早安\nGood morning, Nagi" else { throw SubtitleReadError.invalid }
+    }
+    let bad = Data("00:90:00,000 --> 00:00:01,000\nBad".utf8)
+    guard (try? SubtitleScript.parse(data: bad, extension: "srt")) == nil else { throw SubtitleReadError.invalid }
+    var chinese = Data("00:00:00,000 --> 00:00:01,000\n".utf8)
+    chinese.append(contentsOf: [0xc4, 0xe3, 0xba, 0xc3])
+    guard try SubtitleScript.parse(data: chinese, extension: "srt").text(at: 0) == "你好" else {
+        throw SubtitleReadError.invalid
+    }
+}
+#endif

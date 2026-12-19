@@ -6,6 +6,7 @@ import Combine
 final class PlaybackSession: ObservableObject, Identifiable {
     let id = UUID()
     let player = AVPlayer()
+    let subtitles = SubtitleController()
     let queue: [Movie]
     let library: VideoLibrary
     @Published private(set) var movie: Movie
@@ -81,7 +82,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
                 Task { @MainActor in self?.pause() }
             }
         })
-        progressToken = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 6), queue: .main) { [weak self] _ in
+        progressToken = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 15), queue: .main) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
         open(movie, mayResume: true)
@@ -94,6 +95,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
         seekWorker = nil
         pendingSeek = nil
         player.pause()
+        subtitles.detach()
         player.replaceCurrentItem(with: nil)
         movie = next
         errorText = nil
@@ -139,6 +141,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
                 }
             }
             self.player.replaceCurrentItem(with: item)
+            self.subtitles.attach(to: item, movie: next)
         }
     }
 
@@ -297,12 +300,15 @@ final class PlaybackSession: ObservableObject, Identifiable {
         ready = false
         loader?.cancel()
         seekWorker?.cancel()
+        seekWorker = nil
+        pendingSeek = nil
         messageTimer?.cancel()
         statusToken = nil
         if let progressToken { player.removeTimeObserver(progressToken) }
         progressToken = nil
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers.removeAll()
+        subtitles.detach()
         player.replaceCurrentItem(with: nil)
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
@@ -311,11 +317,12 @@ final class PlaybackSession: ObservableObject, Identifiable {
         guard ready, !saving else { return }
         let url = movie.url
         let time = player.currentTime()
+        let caption = subtitles.snapshot(at: time.seconds)
         saving = true
         Task {
             defer { saving = false }
             do {
-                try await FrameExporter.savePNG(url: url, time: time)
+                try await FrameExporter.savePNG(url: url, time: time, caption: caption)
                 toast("PNG 已保存到相册")
             } catch { toast(error.localizedDescription) }
         }
