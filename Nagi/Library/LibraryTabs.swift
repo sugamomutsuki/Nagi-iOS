@@ -1,5 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 private enum LibraryPage: Hashable { case folders, recent, settings, search }
 
@@ -32,6 +31,7 @@ struct LibraryTabs: View {
     @Environment(\.scenePhase) private var phase
     @State private var page: LibraryPage = .folders
     @State private var picking = false
+    @State private var pickedFolder: URL?
     @State private var replaceID: String?
     @State private var removing: LibraryFolder?
     @State private var details: Movie?
@@ -46,6 +46,7 @@ struct LibraryTabs: View {
             let queue = library.folder(movie.parentID)?.videos ?? [movie]
             play(movie, order.videos(queue))
         }, info: { details = $0 }, add: { id in
+            pickedFolder = nil
             replaceID = id
             picking = true
         }, remove: { removing = $0 })
@@ -85,14 +86,19 @@ struct LibraryTabs: View {
         .onChange(of: phase) { previous, next in
             if next == .active && previous != .active && !picking { library.refresh() }
         }
-        .fileImporter(isPresented: $picking, allowedContentTypes: [.folder],
-                      allowsMultipleSelection: replaceID == nil) { result in
-            do {
-                library.mount(try result.get(), replacing: replaceID)
-            } catch {
-                library.notice = "无法打开文件夹。\(error.localizedDescription)"
+        .sheet(isPresented: $picking, onDismiss: {
+            // Complete dismissal before presenting any access or duplicate alerts.
+            if let pickedFolder {
+                library.mount([pickedFolder], replacing: replaceID)
             }
+            pickedFolder = nil
             replaceID = nil
+        }) {
+            FolderPicker { url in
+                pickedFolder = url
+                picking = false
+            }
+            .ignoresSafeArea()
         }
         .fullScreenCover(item: $details) { movie in
             MovieInfoSheet(url: movie.url)
@@ -132,6 +138,21 @@ private struct FolderScreen: View {
             if !children.isEmpty || !movies.isEmpty {
                 LibraryItems(folders: children, movies: movies, grid: grid,
                              isRoot: folderID == nil, actions: actions)
+                if folderID == nil, children.count == 1, let local = children.first,
+                   local.isLocalRoot, local.count == 0, !library.scanning {
+                    VStack(spacing: 14) {
+                        Text("将视频放入「文件」→「我的 iPhone」→「Nagi」，或选择其他文件夹原地播放。")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("选择文件夹") { actions.add(nil) }
+                            .buttonStyle(.glassProminent)
+                    }
+                    .frame(maxWidth: 320)
+                    .padding(.horizontal, 24)
+                    .padding(.top, 36)
+                }
             } else {
                 Color.clear.frame(height: 1)
             }
@@ -140,18 +161,12 @@ private struct FolderScreen: View {
             if children.isEmpty && movies.isEmpty {
                 if library.scanning {
                     ProgressView("正在读取文件夹")
-                } else if folderID == nil {
-                    ContentUnavailableView {
-                        Label("添加本地文件夹", systemImage: "folder.badge.plus")
-                    } description: {
-                        Text("选择「文件」中的文件夹，直接播放其中的视频。")
-                    } actions: {
-                        Button("选择文件夹") { actions.add(nil) }
-                            .buttonStyle(.glassProminent)
-                    }
                 } else if folder == nil || folder?.unavailable == true {
                     ContentUnavailableView("文件夹不可用", systemImage: "folder.badge.questionmark",
                                            description: Text("请检查文件夹位置和访问权限。"))
+                } else if folder?.isLocalRoot == true {
+                    ContentUnavailableView("没有视频", systemImage: "film",
+                        description: Text("在「文件」中，将视频放入「我的 iPhone」下的 Nagi 文件夹。"))
                 } else {
                     ContentUnavailableView("没有视频", systemImage: "film",
                                            description: Text("添加视频后，下拉即可刷新。"))
@@ -266,7 +281,7 @@ private struct LibraryItems: View {
                 folderLink(item)
                     .buttonStyle(.plain)
                     .contextMenu {
-                        if isRoot {
+                        if isRoot && !item.isLocalRoot {
                             if item.unavailable {
                                 Button("重新授权", systemImage: "folder.badge.plus") { actions.add(item.id) }
                             }
@@ -291,7 +306,7 @@ private struct LibraryItems: View {
     @ViewBuilder private func folderLink(_ item: LibraryFolder) -> some View {
         if item.unavailable {
             Button {
-                if isRoot { actions.add(item.id) }
+                if isRoot && !item.isLocalRoot { actions.add(item.id) }
                 else { library.refresh() }
             } label: { FolderCell(item: item, grid: grid, isRoot: isRoot, busy: library.scanning) }
                 .disabled(library.scanning)
@@ -322,7 +337,9 @@ private struct FolderCell: View {
                 if busy {
                     Text("正在读取…").font(.caption).foregroundStyle(.secondary)
                 } else if item.unavailable {
-                    Text(isRoot ? "轻点重新授权" : "暂时不可用").font(.caption).foregroundStyle(.orange)
+                    Text(isRoot && !item.isLocalRoot ? "轻点重新授权" : "轻点重试").font(.caption).foregroundStyle(.orange)
+                } else if item.isLocalRoot {
+                    Text("我的 iPhone · \(item.count) 个视频").font(.caption).foregroundStyle(.secondary)
                 } else {
                     Text("\(item.count) 个视频").font(.caption).foregroundStyle(.secondary)
                 }
@@ -383,7 +400,8 @@ private struct VideoCell: View {
                         .foregroundStyle(.primary)
                         .lineLimit(2).truncationMode(.middle)
                     if showLocation {
-                        Label(movie.url.deletingLastPathComponent().lastPathComponent, systemImage: "folder")
+                        Label(library.folder(movie.parentID)?.name ?? movie.url.deletingLastPathComponent().lastPathComponent,
+                              systemImage: "folder")
                             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Text(secondary).font(.caption).foregroundStyle(.secondary).lineLimit(1)

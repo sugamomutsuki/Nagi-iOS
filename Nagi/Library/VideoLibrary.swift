@@ -26,6 +26,10 @@ struct PlaybackEntry: Codable, Sendable {
 }
 
 struct LibraryFolder: Identifiable, Sendable {
+    // Stable across container moves. External mounts use UUIDs.
+    static let localID = "nagi-documents"
+    var isLocalRoot: Bool { id == Self.localID }
+
     let id: String
     let name: String
     let modified: Date
@@ -52,6 +56,9 @@ private final class FolderAccess: @unchecked Sendable {
         scoped = url.startAccessingSecurityScopedResource()
     }
     deinit { if scoped { url.stopAccessingSecurityScopedResource() } }
+    var usable: Bool {
+        scoped || FileManager.default.isReadableFile(atPath: url.path)
+    }
     func bookmark() throws -> Data {
         try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
     }
@@ -62,12 +69,33 @@ private struct LibraryIndex: Sendable {
     var movies: [String: Movie] = [:]
     var skipped = false
 
-    static func read(_ roots: [String: FolderAccess]) async throws -> LibraryIndex {
+    static func readDocuments() throws -> LibraryIndex {
+        var index = LibraryIndex()
+        // The app owns Documents. Never store a bookmark or an absolute path for it.
+        let local = URL.documentsDirectory
+        let localID = LibraryFolder.localID
+        let date = (try? local.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        index.folders[localID] = try index.visit(local, root: localID, id: localID, date: date ?? .distantPast)
+        return index
+    }
+
+    static func read(_ roots: [String: FolderAccess]) throws -> LibraryIndex {
         var index = LibraryIndex()
         for (id, access) in roots {
             try Task.checkCancellation()
-            let modified = (try? access.url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-            index.folders[id] = try index.visit(access.url, root: id, id: id, date: modified ?? .distantPast)
+            var failure: NSError?
+            var scanError: Error?
+            NSFileCoordinator().coordinate(readingItemAt: access.url, options: .withoutChanges, error: &failure) { url in
+                let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                do {
+                    let folder = try index.visit(url, root: id, id: id, date: modified ?? .distantPast)
+                    index.folders[id] = folder
+                } catch {
+                    scanError = error
+                }
+            }
+            if let scanError { throw scanError }
+            // No entry on coordination failure. The saved root stays available for reauthorization.
         }
         return index
     }
@@ -77,7 +105,8 @@ private struct LibraryIndex: Sendable {
     ]
 
     private mutating func visit(_ url: URL, root: String, id: String, date: Date) throws -> LibraryFolder {
-        var folder = LibraryFolder(id: id, name: url.lastPathComponent, modified: date)
+        let title = id == LibraryFolder.localID ? "Nagi" : url.lastPathComponent
+        var folder = LibraryFolder(id: id, name: title, modified: date)
         let files: [URL]
         do {
             files = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: Array(Self.keys), options: [.skipsHiddenFiles])
@@ -120,6 +149,7 @@ private struct LibraryIndex: Sendable {
 
 @MainActor
 final class VideoLibrary: ObservableObject {
+    @Published private var documents = LibraryIndex()
     @Published private var index = LibraryIndex()
     @Published private var saved: [SavedRoot] = []
     @Published private var history: [String: PlaybackEntry] = [:]
@@ -145,27 +175,48 @@ final class VideoLibrary: ObservableObject {
     }
 
     var roots: [LibraryFolder] {
-        saved.map { root in
+        let local = documents.folders[LibraryFolder.localID] ?? LibraryFolder(
+            id: LibraryFolder.localID, name: "Nagi", modified: .distantPast, unavailable: true)
+        return [local] + saved.map { root in
             index.folders[root.id] ?? LibraryFolder(id: root.id, name: root.title,
                                                      modified: .distantPast, unavailable: true)
         }
     }
     var recent: [Movie] {
         history.sorted { $0.value.date > $1.value.date }.compactMap { item in
-            guard let movie = index.movies[item.key], entry(movie) != nil else { return nil }
+            guard let movie = documents.movies[item.key] ?? index.movies[item.key],
+                  entry(movie) != nil else { return nil }
             return movie
         }
     }
     var hasHistory: Bool { !history.isEmpty }
-    func folder(_ id: String) -> LibraryFolder? { index.folders[id] }
+    func folder(_ id: String) -> LibraryFolder? { documents.folders[id] ?? index.folders[id] }
     func find(_ text: String) -> [Movie] {
         guard !text.isEmpty else { return [] }
-        return index.movies.values.filter { $0.url.lastPathComponent.localizedStandardContains(text) }
+        let matches: (Movie) -> Bool = { $0.url.lastPathComponent.localizedStandardContains(text) }
+        return documents.movies.values.filter(matches) + index.movies.values.filter(matches)
     }
 
     func start() {
         guard !started else { return }
         started = true
+        // Give Files a visible item on first launch, even before the first movie.
+        // If the user removes the starter folder later, respect that choice.
+        let key = "nagi.didPrepareDocuments.v1"
+        let files = FileManager.default
+        if !UserDefaults.standard.bool(forKey: key) {
+            do {
+                let local = URL.documentsDirectory
+                try files.createDirectory(at: local, withIntermediateDirectories: true)
+                if try files.contentsOfDirectory(atPath: local.path).isEmpty {
+                    try files.createDirectory(at: local.appendingPathComponent("视频", isDirectory: true),
+                                              withIntermediateDirectories: true)
+                }
+                UserDefaults.standard.set(true, forKey: key)
+            } catch {
+                notice = "暂时无法准备「我的 iPhone」中的 Nagi 文件夹。请检查剩余空间后重试。"
+            }
+        }
         refresh()
     }
 
@@ -176,6 +227,7 @@ final class VideoLibrary: ObservableObject {
                 let url = try URL(resolvingBookmarkData: saved[i].bookmark, options: [],
                                   relativeTo: nil, bookmarkDataIsStale: &stale)
                 let access = FolderAccess(url)
+                guard access.usable else { continue }
                 if stale, let bookmark = try? access.bookmark() {
                     saved[i].bookmark = bookmark
                     saved[i].title = url.lastPathComponent
@@ -188,21 +240,22 @@ final class VideoLibrary: ObservableObject {
             }
         }
         work?.cancel()
-        scanning = !saved.isEmpty
+        scanning = true
         let scopes = grants
         work = Task {
-            let scan = Task.detached(priority: .userInitiated) { try await LibraryIndex.read(scopes) }
-            let result = await withTaskCancellationHandler {
-                try? await scan.value
+            // A slow file provider must not prevent the user from playing local movies.
+            let local = Task.detached(priority: .userInitiated) { try LibraryIndex.readDocuments() }
+            let scan = Task.detached(priority: .userInitiated) { try LibraryIndex.read(scopes) }
+            await withTaskCancellationHandler {
+                if let result = try? await local.value, !Task.isCancelled { documents = result }
+                if let result = try? await scan.value, !Task.isCancelled { index = result }
             } onCancel: {
+                local.cancel()
                 scan.cancel()
             }
             guard !Task.isCancelled else { return }
-            if let result {
-                index = result
-                if result.skipped {
-                    notice = "部分文件暂时无法读取，请检查文件夹权限后下拉刷新。"
-                }
+            if documents.skipped || index.skipped {
+                notice = "部分文件暂时无法读取，请检查文件夹权限后下拉刷新。"
             }
             scanning = false
         }
@@ -214,9 +267,20 @@ final class VideoLibrary: ObservableObject {
     }
 
     func mount(_ urls: [URL], replacing id: String? = nil) {
+        guard id != LibraryFolder.localID else { return }
+        let local = URL.documentsDirectory.resolvingSymlinksInPath().standardizedFileURL.path
         for url in urls {
             let access = FolderAccess(url)
-            let duplicate = grants.first { $0.value.url.standardizedFileURL.path == url.standardizedFileURL.path }?.key
+            let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+            if path == local || path.hasPrefix(local + "/") {
+                notice = "这个文件夹已包含在「我的 iPhone」中的 Nagi 里，无需再次添加。"
+                continue
+            }
+            guard access.usable else {
+                notice = "未获得文件夹访问权限。你也可以将视频放入「文件」→「我的 iPhone」→「Nagi」。"
+                continue
+            }
+            let duplicate = grants.first { $0.value.url.resolvingSymlinksInPath().standardizedFileURL.path == path }?.key
             if let duplicate, duplicate != id {
                 notice = "「\(url.lastPathComponent)」已经添加。"
                 continue
@@ -240,6 +304,7 @@ final class VideoLibrary: ObservableObject {
     }
 
     func remove(_ id: String) {
+        guard saved.contains(where: { $0.id == id }) else { return }
         grants.removeValue(forKey: id)
         saved.removeAll { $0.id == id }
         history = history.filter { !$0.key.hasPrefix(id + "/") }
