@@ -90,6 +90,11 @@ while (( SECONDS < deadline )); do
     xcrun simctl io "$udid" screenshot checks/Nagi-player.png
     shot=1
   fi
+  for panel in information settings search captions speed options; do
+    if [[ -f "$documents/capture-$panel.txt" && ! -s "checks/Nagi-$panel.png" ]]; then
+      xcrun simctl io "$udid" screenshot "checks/Nagi-$panel.png"
+    fi
+  done
   if [[ -s "$documents/probe.txt" ]]; then
     cp "$documents/probe.txt" checks/probe.txt
     cat checks/probe.txt
