@@ -4,7 +4,7 @@ import UIKit
 /// Lives behind the controls, so touches on buttons or the timeline never seek twice.
 struct PlaybackGestures: UIViewRepresentable {
     let singleTap: () -> Void
-    let doubleTap: (Int) -> Void
+    let doubleTap: (Int) -> Bool
     let drag: (CGFloat, Bool) -> Void
     let hold: (Bool) -> Void
 
@@ -67,7 +67,7 @@ struct PlaybackGestures: UIViewRepresentable {
             // After a successful edge double-tap, each additional tap on that side
             // should act immediately without waiting for a second tap to fail.
             let continuation: Bool
-            if let recentSkip, ProcessInfo.processInfo.systemUptime - recentSkip.time < 0.6,
+            if let recentSkip, ProcessInfo.processInfo.systemUptime - recentSkip.time < PlaybackFeedback.tapWindow,
                zone(touch.location(in: view).x, in: view) == recentSkip.direction {
                 continuation = true
             } else {
@@ -93,10 +93,11 @@ struct PlaybackGestures: UIViewRepresentable {
                 return
             }
             let direction = zone(gesture.location(in: view).x, in: view)
-            if direction != 0 {
+            if actions.doubleTap(direction), direction != 0 {
                 recentSkip = (direction, ProcessInfo.processInfo.systemUptime)
+            } else {
+                recentSkip = nil
             }
-            actions.doubleTap(direction)
         }
 
         @objc private func panned(_ gesture: UIPanGestureRecognizer) {
@@ -141,19 +142,63 @@ struct PlaybackGestures: UIViewRepresentable {
     }
 }
 
-/// Insert with a new identity for each tap, including repeated jumps.
-struct SeekFeedback: View {
+/// Preserve the original timestamps of in-flight chevrons when the next tap arrives.
+struct PlaybackFeedback {
+    struct Pulse: Identifiable {
+        let id = UUID()
+        let time: TimeInterval
+    }
+    static let tapWindow: TimeInterval = 0.6
+    static let arrowLifetime: TimeInterval = 0.65
+
     let direction: Int
-    let seconds: Int
+    let started: TimeInterval
+    let latest: Pulse
+    let pulses: [Pulse]
+    private let distance: Double
+
+    var seconds: Int { direction == 0 ? 0 : max(1, Int(distance.rounded())) }
+    var lifetime: TimeInterval { direction == 0 ? 0.6 : 0.72 }
+
+    init(direction: Int, distance: Double = 0, after previous: PlaybackFeedback? = nil,
+         now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        self.direction = direction
+        let pulse = Pulse(time: now)
+        latest = pulse
+        if let previous, direction != 0, direction == previous.direction,
+           now - previous.latest.time < Self.tapWindow {
+            started = previous.started
+            self.distance = previous.distance + abs(distance)
+            pulses = previous.pulses.filter { now - $0.time < Self.arrowLifetime } + [pulse]
+        } else {
+            started = now
+            self.distance = abs(distance)
+            pulses = direction == 0 ? [] : [pulse]
+        }
+    }
+}
+
+struct SeekFeedback: View {
+    let event: PlaybackFeedback
     let playing: Bool
+    let progress: Double
+    let side: CGFloat
+    let bottom: CGFloat
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var start = Date()
 
     var body: some View {
         GeometryReader { proxy in
-            TimelineView(.animation) { context in
-                let elapsed = max(0, context.date.timeIntervalSince(start))
-                feedback(size: proxy.size, elapsed: elapsed)
+            TimelineView(.animation) { _ in
+                let now = ProcessInfo.processInfo.systemUptime
+                let age = max(0, now - event.latest.time)
+                if event.direction == 0 {
+                    center(age: age)
+                        .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
+                } else {
+                    sideFeedback(size: proxy.size, now: now)
+                        .opacity(min(1, max(0, (now - event.started) / 0.06),
+                                     max(0, (event.lifetime - age) / 0.16)))
+                }
             }
         }
         .clipped()
@@ -161,48 +206,62 @@ struct SeekFeedback: View {
         .accessibilityHidden(true)
     }
 
-    private func feedback(size: CGSize, elapsed: TimeInterval) -> some View {
-        let opacity = max(0, min(1, elapsed / 0.07, (0.68 - elapsed) / 0.18))
-        let progress: CGFloat = reduceMotion ? 1 : min(1, CGFloat(elapsed) / 0.33)
-        let radius = max(size.height * 0.85, size.width * 0.53)
-        let inset = size.width * (0.285 + 0.045 * progress) - radius
-        let x = size.width * (direction < 0 ? 0.17 : 0.83)
-        return ZStack {
-            if direction == 0 {
-                Image(systemName: playing ? "play.fill" : "pause.fill")
-                    .font(.system(size: 32, weight: .bold))
-                    .frame(width: 76, height: 76)
-                    .background(.black.opacity(0.4), in: Circle())
-                    .scaleEffect(0.95 + 0.05 * progress)
-            } else {
-                Circle()
-                    .fill(.white.opacity(0.13))
-                    .frame(width: radius * 2, height: radius * 2)
-                    .position(x: direction < 0 ? inset : size.width - inset, y: size.height / 2)
-                arrows(elapsed)
-                    .position(x: x, y: size.height / 2)
-            }
-        }
-        .foregroundStyle(.white)
-        .frame(width: size.width, height: size.height)
-        .opacity(opacity)
+    private func center(age: TimeInterval) -> some View {
+        let appear = min(1, age / 0.16)
+        let exit = min(1, max(0, (age - 0.38) / 0.22))
+        let scale = 1 - 0.15 * (1 - appear) * (1 - appear) + 0.06 * exit
+        return Image(systemName: playing ? "play.fill" : "pause.fill")
+            .font(.system(size: 32, weight: .bold))
+            .foregroundStyle(.white)
+            .offset(x: playing ? 1.5 : 0)
+            .frame(width: 76, height: 76)
+            .glassEffect(.regular, in: .circle)
+            .scaleEffect(reduceMotion ? 1 : CGFloat(scale))
+            .opacity(min(1, age / 0.09) * (1 - exit))
     }
 
-    private func arrows(_ elapsed: TimeInterval) -> some View {
-        VStack(spacing: 7) {
-            HStack(spacing: -2) {
-                ForEach(0..<3, id: \.self) { i in
-                    let order = direction > 0 ? i : 2 - i
-                    let peak = 0.11 + 0.10 * Double(order)
-                    let pulse = max(0, 1 - abs(elapsed - peak) / 0.16)
-                    Image(systemName: direction > 0 ? "chevron.right" : "chevron.left")
-                        .font(.system(size: 19, weight: .heavy))
-                        .opacity(reduceMotion ? 1 : 0.48 + 0.52 * pulse)
+    private func sideFeedback(size: CGSize, now: TimeInterval) -> some View {
+        let forward = event.direction > 0
+        let travel: CGFloat = min(50, max(34, size.width * 0.062))
+        return ZStack(alignment: .bottom) {
+            HStack(spacing: 8) {
+                if !forward { arrows(now: now, travel: travel) }
+                Text((forward ? "+" : "−") + String(event.seconds))
+                    .font(.system(size: 17, weight: .semibold)).monospacedDigit()
+                if forward { arrows(now: now, travel: travel) }
+            }
+            .environment(\.layoutDirection, .leftToRight)
+            .foregroundStyle(.white)
+            .shadow(color: .black.opacity(0.75), radius: 4, y: 1)
+            .position(x: size.width * (forward ? 0.825 : 0.175), y: size.height / 2)
+            Capsule().fill(.white.opacity(0.28))
+                .overlay(alignment: .leading) {
+                    Capsule().fill(.white)
+                        .frame(width: max(0, size.width - 2 * side) * CGFloat(min(1, max(0, progress))))
+                }
+                .frame(height: 3)
+                .padding(.horizontal, side)
+                .padding(.bottom, bottom)
+        }
+        .frame(width: size.width, height: size.height)
+    }
+
+    private func arrows(now: TimeInterval, travel: CGFloat) -> some View {
+        let symbol = event.direction > 0 ? "chevron.right" : "chevron.left"
+        return ZStack {
+            if reduceMotion {
+                Image(systemName: symbol)
+            } else {
+                ForEach(event.pulses) { pulse in
+                    let t = min(1, max(0, (now - pulse.time) / PlaybackFeedback.arrowLifetime))
+                    let x = CGFloat(event.direction) * travel * CGFloat(0.5 - (1 - t) * (1 - t))
+                    Image(systemName: symbol)
+                        .offset(x: x)
+                        .opacity(min(1, t / 0.09, (1 - t) / 0.33))
                 }
             }
-            Text("\(abs(seconds)) 秒")
-                .font(.system(size: 15, weight: .semibold)).monospacedDigit()
         }
-        .shadow(color: .black.opacity(0.65), radius: 4, y: 1)
+        .font(.system(size: 16, weight: .bold))
+        .frame(width: reduceMotion ? 16 : travel + 16, height: 22)
     }
 }

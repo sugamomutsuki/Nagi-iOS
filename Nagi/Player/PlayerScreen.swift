@@ -3,12 +3,6 @@ import AVFoundation
 
 private enum OverlayPage { case captions, speed, options, info }
 
-private struct Jump: Identifiable {
-    let id = UUID()
-    let direction: Int
-    let seconds: Int
-}
-
 struct PlayerScreen: View {
     @ObservedObject var session: PlaybackSession
     @ObservedObject private var subtitles: SubtitleController
@@ -20,10 +14,11 @@ struct PlayerScreen: View {
     @AppStorage(NagiKeys.mode) private var mode: EndMode = .stop
     @State private var controls = true
     @State private var popup: OverlayPage?
+    @State private var measuredHeight: CGFloat?
     @State private var hideTask: Task<Void, Never>?
     @State private var haptics = PlaybackHaptics()
     @State private var swipe: SeekOrigin?
-    @State private var jump: Jump?
+    @State private var jump: PlaybackFeedback?
 
     init(session: PlaybackSession) {
         self.session = session
@@ -56,6 +51,17 @@ struct PlayerScreen: View {
             hideTask?.cancel()
             if !subtitles.isPickingFile { session.stop() }
         }
+        #if DEBUG && targetEnvironment(simulator)
+        .onReceive(ProbeScreen.requests) { request in
+            switch request {
+            case .captions: openMenu(.captions)
+            case .speed: openMenu(.speed)
+            case .options: openMenu(.options)
+            case .close: closeMenu()
+            default: break
+            }
+        }
+        #endif
         .onChange(of: phase) { _, now in
             if now == .inactive {
                 session.finishScrubIfNeeded()
@@ -96,6 +102,7 @@ struct PlayerScreen: View {
         let top: CGFloat = wide ? max(24, insets.top) : max(52, insets.top) + 4
         let bottom: CGFloat = wide ? max(24, insets.bottom) : max(35, insets.bottom + 6)
         let showBar = chrome || session.scrubbing
+        let dimming: Double = popup == nil ? (chrome ? 0.19 : 0) : (popup == .info ? 0.19 : 0.22)
         return ZStack {
             PlaybackSurface(player: session.player, ambient: ambient)
                 .allowsHitTesting(false)
@@ -103,8 +110,8 @@ struct PlayerScreen: View {
                 SubtitleOverlay(controller: subtitles, session: session, controlsVisible: showBar)
                     .allowsHitTesting(false)
             }
-            Color.black.opacity(chrome ? 0.19 : 0)
-                .animation(motion, value: chrome)
+            Color.black.opacity(dimming)
+                .animation(motion, value: dimming)
                 .allowsHitTesting(false)
             PlaybackGestures(singleTap: {
                 guard session.errorText == nil else { return }
@@ -113,7 +120,7 @@ struct PlayerScreen: View {
                 scheduleHide()
             }, doubleTap: doubleTap, drag: { dx, done in
                 pan(dx, width: size.width, ended: done)
-            }, hold: { session.hold($0) })
+            }, hold: changeHold)
             .allowsHitTesting(popup == nil)
             .accessibilityHidden(true)
 
@@ -162,27 +169,15 @@ struct PlayerScreen: View {
         .buttonStyle(.plain)
     }
 
-    @ViewBuilder
-    private func feedback(_ jump: Jump, side: CGFloat, bottom: CGFloat) -> some View {
-        ZStack(alignment: .bottom) {
-            SeekFeedback(direction: jump.direction, seconds: jump.seconds, playing: session.playing)
-            if jump.direction != 0 {
-                GeometryReader { box in
-                    Capsule().fill(.white.opacity(0.28))
-                    Capsule().fill(.white)
-                        .frame(width: box.size.width * session.position / max(0.001, session.duration))
-                }
-                .frame(height: 3)
-                .padding(.horizontal, side)
-                .padding(.bottom, bottom)
+    private func feedback(_ jump: PlaybackFeedback, side: CGFloat, bottom: CGFloat) -> some View {
+        SeekFeedback(event: jump, playing: session.playing,
+                     progress: session.position / max(0.001, session.duration), side: side, bottom: bottom)
+            .task(id: jump.latest.id) {
+                do { try await Task.sleep(for: .seconds(jump.lifetime)) } catch { return }
+                guard self.jump?.latest.id == jump.latest.id else { return }
+                self.jump = nil
+                scheduleHide()
             }
-        }
-        .allowsHitTesting(false)
-        .id(jump.id)
-        .task(id: jump.id) {
-            do { try await Task.sleep(for: .milliseconds(690)) } catch { return }
-            if self.jump?.id == jump.id { self.jump = nil; scheduleHide() }
-        }
     }
 
     private func statusBanner(top: CGFloat, wide: Bool) -> some View {
@@ -205,23 +200,31 @@ struct PlayerScreen: View {
         .allowsHitTesting(false)
     }
 
-    private func doubleTap(_ direction: Int) {
-        guard session.ready, !session.scrubbing else { return }
-        hideTask?.cancel()
+    private func changeHold(_ entering: Bool) {
+        guard session.hold(entering) else { return }
+        if entering { jump = nil }
+        if phase == .active { haptics.temporaryRate(entering: entering) }
+    }
+
+    private func doubleTap(_ direction: Int) -> Bool {
+        guard session.ready, !session.scrubbing, !session.holding else { return false }
         if direction == 0 {
-            jump = Jump(direction: 0, seconds: 0)
-            controls = false
+            let wasPlaying = session.playing
             session.toggle()
-            return
+            guard session.playing != wasPlaying else { return false }
+            jump = PlaybackFeedback(direction: 0)
+            haptics.playbackToggle()
+        } else {
+            let before = session.position
+            session.skip(Double(direction) * 10)
+            let moved = abs(session.position - before)
+            guard moved > 0 else { return false }
+            jump = PlaybackFeedback(direction: direction, distance: moved, after: jump)
+            haptics.skip(toEdge: session.position <= 0 || session.position >= session.duration)
         }
-        let before = session.position
-        session.skip(Double(direction) * 10)
-        let moved = abs(session.position - before)
-        guard moved > 0 else { scheduleHide(); return }
-        let previous = jump?.direction == direction ? (jump?.seconds ?? 0) : 0
-        jump = Jump(direction: direction, seconds: previous + max(1, Int(moved.rounded())))
+        hideTask?.cancel()
         controls = false
-        haptics.skip(toEdge: session.position <= 0 || session.position >= session.duration)
+        return true
     }
 
     private func pan(_ dx: CGFloat, width: CGFloat, ended: Bool) {
@@ -321,7 +324,7 @@ struct PlayerScreen: View {
         let clearance = bottom + 44 + (wide ? 12 : 13)
         let available = max(145, size.height - clearance - (wide ? 14 : 62))
         return ZStack(alignment: .bottomTrailing) {
-            Color.black.opacity(popup == nil || popup == .info ? 0 : 0.22)
+            Color.clear
                 .contentShape(Rectangle())
                 .onTapGesture { closeMenu() }
                 .accessibilityHidden(true)
@@ -329,39 +332,51 @@ struct PlayerScreen: View {
                 let width = min(page == .captions ? 298 : 270, size.width - 2 * side)
                 // Align each transition with the actual button centre in the action capsule.
                 let fromRight: CGFloat = page == .captions ? 188 : (page == .speed ? 133 : 28)
-                let height = min(available, panelHeight(page))
+                let height = min(available, measuredHeight ?? initialHeight(page))
                 let anchor = UnitPoint(x: max(0, (width - fromRight) / (width + side)),
                                        y: (height - 22) / (height + clearance))
                 ScrollView {
-                    switch page {
-                    case .captions: SubtitlePanel(controller: subtitles, close: closeMenu)
-                    case .speed: speedPanel
-                    case .options: optionsPanel
-                    case .info: EmptyView()
+                    Group {
+                        switch page {
+                        case .captions: SubtitlePanel(controller: subtitles, close: closeMenu)
+                        case .speed: speedPanel
+                        case .options: optionsPanel
+                        case .info: EmptyView()
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { value in
+                        guard popup == page, value > 0, measuredHeight != value else { return }
+                        withAnimation(measuredHeight == nil || reduced ? nil : .snappy(duration: 0.23)) {
+                            measuredHeight = value
+                        }
                     }
                 }
                 .scrollBounceBehavior(.basedOnSize)
                 .frame(width: width, height: height)
-                .glassEffect(.regular, in: .rect(cornerRadius: 28))
+                .pressablePanel(cornerRadius: 28)
                 .padding(.trailing, side)
                 .padding(.bottom, clearance)
                 .transition(reduced ? .opacity : .scale(scale: 0.16, anchor: anchor).combined(with: .opacity))
                 .zIndex(1)
             }
             if popup == .info {
-                MovieInfoPanel(metadata: session.metadata, close: closeMenu)
-                    .transition(.opacity).zIndex(2)
+                MovieInfoPanel(metadata: session.metadata, close: closeMenu, dimming: 0.04)
+                    .zIndex(2)
             }
         }
         .allowsHitTesting(popup != nil)
         .accessibilityHidden(popup == nil)
     }
 
-    private func panelHeight(_ page: OverlayPage) -> CGFloat {
+    // Measure the actual content, including the current subtitle page, tracks,
+    // Dynamic Type, and error messages. Scroll only beyond the available height.
+    private func initialHeight(_ page: OverlayPage) -> CGFloat {
         switch page {
         case .speed: return 224
         case .options: return 286
-        case .captions: return 360
+        case .captions: return 200
         case .info: return 0
         }
     }
@@ -382,6 +397,8 @@ struct PlayerScreen: View {
                                     .background(.white.opacity(speed == session.rate ? 0.26 : 0.08), in: Capsule())
                             }
                             .buttonStyle(GlassPress(round: false))
+                            .panelControl()
+                            .accessibilityAddTraits(speed == session.rate ? .isSelected : [])
                         }
                     }
                 }
@@ -406,10 +423,13 @@ struct PlayerScreen: View {
                         if mode == choice { Image(systemName: "checkmark").fontWeight(.semibold) }
                     }.frame(minHeight: 44).contentShape(Rectangle())
                 }
+                .buttonStyle(PanelRowPress())
+                .accessibilityAddTraits(mode == choice ? .isSelected : [])
             }
             Divider()
             Toggle(isOn: $ambient) { Label("氛围模式", systemImage: "light.max") }
                 .frame(minHeight: 52)
+                .panelControl()
             Divider()
             Button { openMenu(.info) } label: {
                 HStack {
@@ -418,11 +438,13 @@ struct PlayerScreen: View {
                     Image(systemName: "chevron.right").foregroundStyle(.secondary)
                 }.frame(minHeight: 45).contentShape(Rectangle())
             }
+            .buttonStyle(PanelRowPress())
         }
         .padding(.horizontal, 18).padding(.vertical, 10)
     }
 
     private func openMenu(_ page: OverlayPage) {
+        measuredHeight = nil
         withAnimation(panelMotion) { popup = page }
     }
 

@@ -103,6 +103,7 @@ struct SubtitlePanel: View {
     @ObservedObject var controller: SubtitleController
     let close: () -> Void
     @State private var page: Page = .tracks
+    @Environment(\.accessibilityReduceMotion) private var reduced
 
     private enum Page: String {
         case tracks = "字幕", secondary = "第二字幕", style = "字幕设置"
@@ -113,8 +114,11 @@ struct SubtitlePanel: View {
             HStack {
                 if page != .tracks {
                     Button { navigate(.tracks) } label: {
-                        Image(systemName: "chevron.left").frame(width: 36, height: 40).contentShape(Rectangle())
-                    }.accessibilityLabel("返回")
+                        Image(systemName: "chevron.left").frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(GlassPress())
+                    .panelControl()
+                    .accessibilityLabel("返回")
                 }
                 Text(page.rawValue).font(.headline)
                 Spacer()
@@ -122,9 +126,12 @@ struct SubtitlePanel: View {
                 Button(action: close) {
                     Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
                         .frame(width: 30, height: 30)
-                        .background(.white.opacity(0.12), in: Circle())
+                        .glassEffect(.regular.interactive(), in: .circle)
                         .frame(width: 44, height: 44).contentShape(Rectangle())
-                }.accessibilityLabel("关闭")
+                }
+                .buttonStyle(.plain)
+                .panelControl()
+                .accessibilityLabel("关闭")
             }
             Divider()
             if page == .style {
@@ -136,7 +143,6 @@ struct SubtitlePanel: View {
                 Text(error).font(.footnote).foregroundStyle(.secondary).padding(.vertical, 8)
             }
         }
-        .buttonStyle(GlassPress(round: false))
         .font(.subheadline)
         .padding(.horizontal, 16).padding(.vertical, 8)
         .fileImporter(isPresented: $controller.isPickingFile, allowedContentTypes: [.data]) { result in
@@ -146,7 +152,7 @@ struct SubtitlePanel: View {
     }
 
     private func navigate(_ to: Page) {
-        withAnimation(.snappy(duration: 0.22)) { page = to }
+        withAnimation(reduced ? .linear(duration: 0.12) : .snappy(duration: 0.22)) { page = to }
     }
 
     @ViewBuilder private var choices: some View {
@@ -196,6 +202,7 @@ struct SubtitlePanel: View {
             .frame(minHeight: 46)
             .contentShape(Rectangle())
         }
+        .buttonStyle(PanelRowPress())
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -206,6 +213,7 @@ struct SubtitlePanel: View {
                 Slider(value: $controller.style.size, in: 0.7...1.6, step: 0.05)
                 Text("\(Int((controller.style.size * 100).rounded()))%").monospacedDigit()
             }
+            .panelControl()
             HStack {
                 Text("颜色")
                 Spacer()
@@ -218,25 +226,35 @@ struct SubtitlePanel: View {
                                 }
                             }
                             .frame(width: 34, height: 38)
-                    }.accessibilityLabel(ink.rawValue)
+                    }
+                    .buttonStyle(GlassPress())
+                    .panelControl()
+                    .accessibilityLabel(ink.rawValue)
                 }
             }
             Toggle("黑色描边", isOn: $controller.style.outline)
+                .panelControl()
             HStack {
                 Text("上下位置")
                 Slider(value: $controller.style.lift, in: 0.02...0.65, step: 0.01)
             }
+            .panelControl()
             Divider()
             Stepper(value: $controller.delay, in: -5...5, step: 0.1) {
                 Text(String(format: "延迟 %+.1f 秒", abs(controller.delay) < 0.05 ? 0 : controller.delay))
                     .monospacedDigit()
             }
+            .panelControl()
             Text("负值提前显示，正值推迟显示。").font(.caption).foregroundStyle(.secondary)
             Toggle("截图包含字幕", isOn: $controller.style.includeInPNG)
-            Button("恢复默认设置") {
+                .panelControl()
+            Button {
                 controller.style = SubtitleStyle()
                 controller.delay = 0
-            }.frame(minHeight: 40)
+            } label: {
+                Text("恢复默认设置").frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(PanelRowPress())
         }
         .padding(.top, 10)
     }

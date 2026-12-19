@@ -25,6 +25,20 @@ final class PlaybackHaptics {
 
     private var enabled: Bool { UserDefaults.standard.bool(forKey: NagiKeys.haptics) }
 
+    func playbackToggle() {
+        guard enabled else { return }
+        impact.impactOccurred(intensity: 0.72)
+    }
+
+    func temporaryRate(entering: Bool) {
+        guard enabled else { return }
+        if entering {
+            edge.impactOccurred(intensity: 0.76)
+        } else {
+            impact.impactOccurred(intensity: 0.55)
+        }
+    }
+
     func skip(toEdge: Bool) {
         guard enabled else { return }
         if toEdge { edge.impactOccurred() } else { impact.impactOccurred() }

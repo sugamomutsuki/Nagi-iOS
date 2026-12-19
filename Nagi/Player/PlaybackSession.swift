@@ -199,11 +199,15 @@ final class PlaybackSession: ObservableObject, Identifiable {
         applyRate()
     }
 
-    func hold(_ enabled: Bool) {
-        guard enabled != holding else { return }
-        if enabled && (!playing || !ready || scrubbing) { return }
+    /// Only changes to the effective rate should trigger tactile feedback.
+    @discardableResult
+    func hold(_ enabled: Bool) -> Bool {
+        guard enabled != holding else { return false }
+        if enabled && (!playing || !ready || scrubbing || rate == holdRate) { return false }
+        let previous = speed
         holding = enabled
         applyRate()
+        return previous != speed
     }
 
     func skip(_ seconds: Double) {

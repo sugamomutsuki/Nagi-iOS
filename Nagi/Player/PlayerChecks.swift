@@ -1,8 +1,15 @@
 #if DEBUG && targetEnvironment(simulator)
 import Foundation
+import Combine
 import AVFoundation
 import SwiftUI
 import UIKit
+
+// Only the disposable simulator uses these events to capture the real views.
+enum ProbeScreen {
+    case details(Movie?), settings, search, library, captions, speed, options, close
+    @MainActor static let requests = PassthroughSubject<ProbeScreen, Never>()
+}
 
 private struct CheckError: LocalizedError {
     let errorDescription: String?
@@ -101,13 +108,37 @@ private func checkFolders(_ library: VideoLibrary, video: URL) async throws -> [
     return films
 }
 
+private func checkFeedback() throws {
+    let first = PlaybackFeedback(direction: 1, distance: 10, now: 1)
+    let second = PlaybackFeedback(direction: 1, distance: 10, after: first, now: 1.16)
+    let third = PlaybackFeedback(direction: 1, distance: 10, after: second, now: 1.34)
+    let later = PlaybackFeedback(direction: 1, distance: 10, after: third, now: 1.9)
+    let reversed = PlaybackFeedback(direction: -1, distance: 6, after: third, now: 1.55)
+    let reset = PlaybackFeedback(direction: 1, distance: 10, after: third, now: 2.3)
+    let center = PlaybackFeedback(direction: 0, after: first, now: 1.25)
+    guard first.seconds == 10, first.pulses.count == 1, second.pulses.count == 2,
+          third.pulses.count == 3, third.seconds == 30, third.pulses.first?.id == first.latest.id,
+          later.pulses.count == 2, later.seconds == 40, reversed.pulses.count == 1,
+          reversed.seconds == 6, reset.pulses.count == 1, reset.seconds == 10,
+          center.pulses.isEmpty, center.lifetime == 0.6 else {
+        throw CheckError("Seek pulse identity, expiry, direction, accumulation or reset failed")
+    }
+}
+
 @MainActor
 func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async {
     let folder = URL.documentsDirectory
     func signal(_ name: String, _ value: String) {
         try? value.write(to: folder.appendingPathComponent(name + ".txt"), atomically: true, encoding: .utf8)
     }
+    @MainActor func capture(_ screen: ProbeScreen, name: String) async throws {
+        ProbeScreen.requests.send(screen)
+        try await Task.sleep(for: .milliseconds(800))
+        signal("capture-" + name, "ready")
+        try await Task.sleep(for: .milliseconds(850))
+    }
     do {
+        try checkFeedback()
         let video = try await SimulatorProbe.run()
         let films = try await checkFolders(library, video: video)
         let one = films[0]
@@ -128,6 +159,12 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         guard let frame = UIImage(data: overlaid)?.cgImage, frame.width == 640, frame.height == 360,
               plain != overlaid else { throw CheckError("Subtitle PNG resolution or overlay failed") }
         try await Task.sleep(for: .seconds(1))
+        try await capture(.details(one), name: "information")
+        ProbeScreen.requests.send(.details(nil))
+        try await capture(.settings, name: "settings")
+        try await capture(.search, name: "search")
+        ProbeScreen.requests.send(.library)
+        try await Task.sleep(for: .milliseconds(700))
         library.record(one, position: 1.25, duration: 8, finished: false)
         let player = PlaybackSession(one, queue: films, library: library)
         present(player)
@@ -156,13 +193,23 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         try await Task.sleep(for: .milliseconds(900))
         let nativeRotation = beganWide && wentTall && windowIsWide()
         signal("ready", "1")
-        try await Task.sleep(for: .seconds(4))
+        try await Task.sleep(for: .seconds(1))
+        try await capture(.captions, name: "captions")
+        try await capture(.speed, name: "speed")
+        try await capture(.options, name: "options")
+        ProbeScreen.requests.send(.close)
         guard abs(VideoLibrary().resumeTime(for: one) - 4) < 0.1 else { throw CheckError("History persistence failed") }
+        guard !player.hold(true), !player.holding else { throw CheckError("Hold while paused") }
         player.toggle()
-        player.hold(true)
-        guard player.speed == 2 && player.holding else { throw CheckError("Hold rate failed") }
-        player.hold(false)
-        guard player.speed == 1 else { throw CheckError("Release hold failed") }
+        guard player.hold(true), !player.hold(true), player.speed == 2, player.holding else {
+            throw CheckError("Hold rate or repeated entry failed")
+        }
+        guard player.hold(false), !player.hold(false), player.speed == 1 else {
+            throw CheckError("Release hold or repeated release failed")
+        }
+        player.setRate(2)
+        guard !player.hold(true), !player.holding else { throw CheckError("Redundant hold") }
+        player.setRate(1)
         let prefs = UserDefaults.standard
         prefs.set(EndMode.repeatOne.rawValue, forKey: NagiKeys.mode)
         player.scrub(to: 0.93, ended: true)
@@ -174,7 +221,7 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         player.scrub(to: 0.94, ended: true)
         try await waitFor("Pause at end failed") { player.finished && !player.playing }
         guard library.recent.count == 2, library.resumeTime(for: one) == 0 else { throw CheckError("Completion history failed") }
-        signal("probe","PASS • native scene rotation=\(nativeRotation), relative seek, subtitle parsing, matching, bilingual display, offset, memory, manual import, original and subtitled PNG, home contents, media metadata, UIKit picker configuration and callbacks, Documents discovery and refresh, local identity, duplicate prevention, bookmark restore, unmount, search, history, playback, orientation, seek preview, speed, loop, next, stop")
+        signal("probe","PASS • native scene rotation=\(nativeRotation), relative seek, seek bursts and reversal, temporary rate transitions, subtitle parsing, matching, bilingual display, offset, memory, manual import, original and subtitled PNG, home contents, media metadata, UIKit picker configuration and callbacks, Documents discovery and refresh, local identity, duplicate prevention, bookmark restore, unmount, search, history, playback, orientation, seek preview, speed, loop, next, stop")
     } catch {
         signal("probe","FAIL • " + error.localizedDescription + " " + String(describing: error))
     }
