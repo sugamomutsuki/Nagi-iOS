@@ -64,16 +64,21 @@ PY
 read -r runtime model < "$tmp/selection"
 echo "Testing on $model with $runtime"
 udid=$(xcrun simctl create "Nagi-CI-$$" "$model" "$runtime")
-echo "Created $udid. Building simulator target"
+echo "Created $udid. Booting simulator and building simulator target"
+xcrun simctl boot "$udid"
 xcodebuild -project Nagi.xcodeproj -scheme Nagi -configuration Debug \
   -destination "generic/platform=iOS Simulator" ARCHS=arm64 -derivedDataPath "$tmp/BuildData" \
   -sdk iphonesimulator -quiet build
-echo "Booting simulator"
+echo "Waiting for the simulator"
 xcrun simctl bootstatus "$udid" -b
 xcrun simctl install "$udid" "$tmp/BuildData/Build/Products/Debug-iphonesimulator/Nagi.app"
 documents="$(xcrun simctl get_app_container "$udid" "$bundle" data)/Documents"
+# The simulator may spend over 40 seconds starting a video encoder on a cold VM.
+# A fixed H.264 sample keeps playback and frame tests independent of that service.
+mkdir -p "$documents"
+cp ci/sunset.mp4 "$documents/.NagiFixture.mp4"
 xcrun simctl launch "$udid" "$bundle" -NagiProbe
-deadline=$((SECONDS+90))
+deadline=$((SECONDS+135))
 shot=0
 home=0
 while (( SECONDS < deadline )); do
@@ -97,4 +102,4 @@ while (( SECONDS < deadline )); do
   fi
   sleep 0.25
 done
-fail "Timed out after 90 seconds waiting for Documents/probe.txt."
+fail "Timed out after 135 seconds waiting for Documents/probe.txt."
