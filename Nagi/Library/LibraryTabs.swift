@@ -2,6 +2,14 @@ import SwiftUI
 
 private enum LibraryPage: Hashable { case folders, recent, settings, search }
 
+private extension View {
+    /// Search belongs to the bottom tab bar, never to these navigation stacks.
+    func libraryNavigation() -> some View {
+        scrollEdgeEffectStyle(.soft, for: .top)
+            .toolbar(removing: .search)
+    }
+}
+
 private struct VideoActions {
     let play: (Movie) -> Void
     let info: (Movie) -> Void
@@ -30,8 +38,6 @@ struct LibraryTabs: View {
     @EnvironmentObject var library: VideoLibrary
     @Environment(\.scenePhase) private var phase
     @State private var page: LibraryPage = .folders
-    @State private var returnPage: LibraryPage = .folders
-    @State private var requestFocus = false
     @State private var folderPath: [String] = []
     @State private var picking = false
     @State private var pickedFolder: URL?
@@ -39,6 +45,7 @@ struct LibraryTabs: View {
     @State private var removing: LibraryFolder?
     @State private var details: Movie?
     @State private var query = ""
+    @FocusState private var searchFocused: Bool
     @AppStorage(NagiKeys.sort) private var sort = "name"
     @AppStorage(NagiKeys.ascending) private var ascending = true
     let play: (Movie, [Movie]) -> Void
@@ -48,7 +55,10 @@ struct LibraryTabs: View {
         VideoActions(play: { movie in
             let queue = library.folder(movie.parentID)?.videos ?? [movie]
             play(movie, order.videos(queue))
-        }, info: { details = $0 }, add: { id in
+        }, info: { movie in
+            searchFocused = false
+            details = movie
+        }, add: { id in
             pickedFolder = nil
             replaceID = id
             picking = true
@@ -69,27 +79,36 @@ struct LibraryTabs: View {
                 NavigationStack { RecentsScreen(actions: actions) }
             }
             Tab("设置", systemImage: "gearshape", value: LibraryPage.settings) {
-                NavigationStack { SettingsView() }
+                NavigationStack { SettingsView().libraryNavigation() }
             }
             Tab(value: LibraryPage.search, role: .search) {
                 NavigationStack {
-                    MovieSearch(query: $query, requestFocus: $requestFocus, order: order, actions: actions) {
-                        page = returnPage
-                    }
-                    .navigationTitle("搜索")
-                    .toolbar(.hidden, for: .tabBar)
+                    MovieSearch(query: query, order: order, actions: actions)
+                        .navigationTitle("搜索")
                 }
             }
         }
-        // Only the dedicated tab owns a search field. A keyboard dismissal is not a tab change.
-        .onChange(of: page) { previous, current in
-            requestFocus = current == .search
-            if current == .search {
-                returnPage = previous
-            } else {
-                query = ""
+        // Let the system expand the separate search button and restore the previous
+        // tab on cancellation. Dismissing the keyboard alone keeps results visible.
+        .searchable(text: $query, prompt: "搜索全部文件夹")
+        .searchFocused($searchFocused)
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .tabViewSearchActivation(.searchTabSelection)
+        .onChange(of: page) { _, current in
+            if current != .search { query = "" }
+        }
+        #if DEBUG && targetEnvironment(simulator)
+        .onReceive(ProbeScreen.requests) { request in
+            switch request {
+            case .details(let movie): details = movie
+            case .settings: page = .settings
+            case .search: page = .search
+            case .library: page = .folders
+            default: break
             }
         }
+        #endif
         .task { library.start() }
         .onChange(of: phase) { previous, next in
             if next == .active && previous != .active && !picking { library.refresh() }
@@ -108,8 +127,14 @@ struct LibraryTabs: View {
             }
             .ignoresSafeArea()
         }
-        .fullScreenCover(item: $details) { movie in
-            MovieInfoSheet(url: movie.url)
+        .allowsHitTesting(details == nil)
+        .accessibilityHidden(details != nil)
+        .overlay {
+            if let movie = details {
+                MovieInfoSheet(url: movie.url, close: { details = nil })
+                    .ignoresSafeArea(.keyboard)
+                    .id(movie.id)
+            }
         }
         .alert("文件夹", isPresented: Binding(get: { library.notice != nil }, set: { if !$0 { library.notice = nil } })) {
             Button("好") { library.notice = nil }
@@ -186,6 +211,7 @@ private struct FolderScreen: View {
         .refreshable { await library.waitForRefresh() }
         .navigationTitle(folderID == nil ? "文件夹" : (folder?.name ?? "文件夹"))
         .navigationBarTitleDisplayMode(folderID == nil ? .large : .inline)
+        .libraryNavigation()
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if folderID == nil {
@@ -238,6 +264,7 @@ private struct RecentsScreen: View {
             }
         }
         .navigationTitle("最近播放")
+        .libraryNavigation()
         .toolbar {
             if library.hasHistory {
                 Button("清空") { clear = true }
@@ -255,12 +282,9 @@ private struct RecentsScreen: View {
 private struct MovieSearch: View {
     @EnvironmentObject private var library: VideoLibrary
     @AppStorage(NagiKeys.grid) private var grid = true
-    @Binding var query: String
-    @Binding var requestFocus: Bool
-    @FocusState private var focused: Bool
+    let query: String
     let order: LibraryOrder
     let actions: VideoActions
-    let close: () -> Void
 
     var body: some View {
         let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -268,6 +292,7 @@ private struct MovieSearch: View {
         ScrollView {
             LibraryItems(folders: [], movies: matches, grid: grid, actions: actions, showLocation: true)
         }
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .scrollDismissesKeyboard(.interactively)
         .overlay {
             if !key.isEmpty && matches.isEmpty {
@@ -275,43 +300,6 @@ private struct MovieSearch: View {
                 else { ContentUnavailableView.search(text: key) }
             }
         }
-        .safeAreaInset(edge: .bottom) {
-            HStack(spacing: 10) {
-                HStack(spacing: 9) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("搜索全部文件夹", text: $query)
-                        .focused($focused)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .submitLabel(.search)
-                        .onSubmit { focused = false }
-                }
-                .padding(.horizontal, 16)
-                .frame(minHeight: 50)
-                .glassEffect(.regular, in: .capsule)
-                Button {
-                    focused = false
-                    close()
-                } label: {
-                    Image(systemName: "xmark").font(.body.weight(.medium))
-                        .frame(width: 50, height: 50)
-                        .contentShape(Circle())
-                        .glassEffect(.regular.interactive(), in: .circle)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("关闭搜索")
-            }
-            .padding(.horizontal, 16).padding(.vertical, 8)
-        }
-        .task(id: requestFocus) {
-            guard requestFocus else { return }
-            // Wait for the tab transition to install the field. Consume once per entry.
-            try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled, requestFocus else { return }
-            focused = true
-            requestFocus = false
-        }
-        .accessibilityAction(.escape) { close() }
     }
 }
 
