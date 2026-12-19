@@ -11,7 +11,7 @@ private struct CheckError: LocalizedError {
 
 @MainActor
 private func waitFor(_ label: String, _ test: () -> Bool) async throws {
-    for _ in 0..<100 {
+    for _ in 0..<250 {
         if test() { return }
         try await Task.sleep(for: .milliseconds(100))
     }

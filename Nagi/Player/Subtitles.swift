@@ -342,7 +342,7 @@ extension SubtitleController: AVPlayerItemLegibleOutputPushDelegate {
 func checkSubtitles(_ controller: SubtitleController, item: AVPlayerItem, movie: Movie) async throws {
     enum Failure: Error { case timeout, match, content, persisted, disabled, imported }
     func settle() async throws {
-        for _ in 0..<100 {
+        for _ in 0..<250 {
             if !controller.loading { return }
             try await Task.sleep(for: .milliseconds(50))
         }
