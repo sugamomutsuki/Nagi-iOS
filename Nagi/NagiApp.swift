@@ -10,6 +10,7 @@ enum NagiKeys {
     static let holdRate = "player.holdRate"
     static let mode = "player.mode"
     static let orientation = "player.orientation"
+    static let haptics = "player.haptics"
     static let remaining = "player.remaining"
 }
 
@@ -37,6 +38,7 @@ func rateText(_ speed: Double) -> String {
 
 @main
 struct NagiApp: App {
+    @UIApplicationDelegateAdaptor(NagiOrientationDelegate.self) private var orientationDelegate
     @StateObject private var library = VideoLibrary()
     @State private var session: PlaybackSession?
 
@@ -45,7 +47,7 @@ struct NagiApp: App {
             NagiKeys.resume: true, NagiKeys.ambient: true, NagiKeys.holdRate: 2.0,
             NagiKeys.mode: EndMode.stop.rawValue, NagiKeys.orientation: "auto",
             NagiKeys.grid: true, NagiKeys.sort: "name", NagiKeys.ascending: true,
-            NagiKeys.remaining: true
+            NagiKeys.haptics: true, NagiKeys.remaining: true
         ])
     }
 
@@ -92,6 +94,7 @@ struct SettingsView: View {
     @AppStorage(NagiKeys.sort) private var sort = "name"
     @AppStorage(NagiKeys.ascending) private var ascending = true
     @AppStorage(NagiKeys.ambient) private var ambient = true
+    @AppStorage(NagiKeys.haptics) private var haptics = true
     @AppStorage(NagiKeys.resume) private var resume = true
     @AppStorage(NagiKeys.holdRate) private var holdRate = 2.0
     @AppStorage(NagiKeys.mode) private var mode: EndMode = .stop
@@ -102,6 +105,7 @@ struct SettingsView: View {
             Section {
                 Toggle(isOn: $resume) { Label("自动续播", systemImage: "play.circle") }
                 Toggle(isOn: $ambient) { Label("氛围模式", systemImage: "light.max") }
+                Toggle(isOn: $haptics) { Label("播放触觉反馈", systemImage: "waveform") }
                 Picker(selection: $mode) {
                     ForEach(EndMode.allCases, id: \.self) { Text($0.title).tag($0) }
                 } label: { Label("播放模式", systemImage: "repeat") }
@@ -114,7 +118,7 @@ struct SettingsView: View {
                     Text("竖屏").tag("tall")
                 } label: { Label("播放方向", systemImage: "rotate.right") }
             } header: { Text("播放") } footer: {
-                Text("长按画面可临时切换倍速。开启氛围模式后，画面边缘的色彩会延伸至留白区域。")
+                Text("左右滑动预览，双击两侧跳转 10 秒，双击中间播放或暂停。长按画面可临时切换倍速。")
             }
             Section("文件夹") {
                 Picker("显示方式", selection: $grid) {
