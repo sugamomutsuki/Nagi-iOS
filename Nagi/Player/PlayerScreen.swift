@@ -14,7 +14,7 @@ struct PlayerScreen: View {
     @State private var controls = true
     @State private var popup: OverlayPage?
     @State private var hideTask: Task<Void, Never>?
-    @State private var touchingVolume = false
+    @GestureState private var touchingVolume = false
     @GestureState private var holding = false
     @State private var flipped = false
 
@@ -48,8 +48,12 @@ struct PlayerScreen: View {
         }
         .onChange(of: holding) { _, now in session.hold(now) }
         .onChange(of: phase) { _, now in
+            if now == .inactive { session.finishScrubIfNeeded() }
             if now == .background { session.background() }
             if now == .active { session.foreground() }
+        }
+        .onChange(of: session.errorText) { _, message in
+            if message != nil { popup = nil; showControls() }
         }
         .onChange(of: session.playing) { _, now in
             if !now { controls = true }
@@ -169,8 +173,7 @@ struct PlayerScreen: View {
             .frame(height: 42)
             .glassEffect(.regular, in: .capsule)
             .simultaneousGesture(DragGesture(minimumDistance: 0)
-                .onChanged { _ in touchingVolume = true }
-                .onEnded { _ in touchingVolume = false })
+                .updating($touchingVolume) { _, flag, _ in flag = true })
         }
     }
 
@@ -326,10 +329,11 @@ struct PlayerScreen: View {
 private struct TimelineBar: View {
     @ObservedObject var session: PlaybackSession
     @AppStorage(NagiKeys.remaining) private var remaining = true
+    @GestureState private var dragging = false
 
     var body: some View {
         HStack(spacing: 9) {
-            Text(clock(session.position))
+            Text(clock(session.position)).layoutPriority(1)
             GeometryReader { proxy in
                 let width = max(1, proxy.size.width)
                 let fraction = min(1, max(0, session.position / max(session.duration, 0.001)))
@@ -341,10 +345,15 @@ private struct TimelineBar: View {
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                    .updating($dragging) { _, flag, _ in flag = true }
                     .onChanged { session.scrub(to: Double($0.location.x / width), ended: false) }
                     .onEnded { session.scrub(to: Double($0.location.x / width), ended: true) })
             }
             .frame(height: 44)
+            .onChange(of: dragging) { _, active in
+                // System gestures may cancel a drag without dispatching onEnded.
+                if !active { session.finishScrubIfNeeded() }
+            }
             .accessibilityElement()
             .accessibilityLabel("播放进度")
             .accessibilityValue(clock(session.position))
@@ -356,6 +365,7 @@ private struct TimelineBar: View {
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
+            .layoutPriority(1)
             .accessibilityHint("切换剩余时间和总时长")
         }
         .font(.system(size: 14, weight: .medium).monospacedDigit())
@@ -368,6 +378,6 @@ private struct TimelineBar: View {
     private func clock(_ time: Double) -> String {
         let value = Int(max(0, time.isFinite ? time : 0))
         let tail = String(format: "%02d:%02d", (value / 60) % 60, value % 60)
-        return value < 3600 ? tail : "\(value / 3600):" + tail
+        return session.duration < 3600 ? tail : "\(value / 3600):" + tail
     }
 }

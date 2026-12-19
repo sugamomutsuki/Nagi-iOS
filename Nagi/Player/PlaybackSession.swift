@@ -143,6 +143,10 @@ final class PlaybackSession: ObservableObject, Identifiable {
     }
 
     private func fail(_ text: String) {
+        seekWorker?.cancel()
+        seekWorker = nil
+        pendingSeek = nil
+        scrubbing = false
         pause()
         errorText = text
         ready = false
@@ -268,9 +272,13 @@ final class PlaybackSession: ObservableObject, Identifiable {
         library.record(movie, position: position, duration: duration, finished: finished)
     }
 
+    func finishScrubIfNeeded() {
+        if scrubbing { scrub(to: position / max(duration, 0.001), ended: true) }
+    }
+
     func background() {
         userResumed = playing
-        if scrubbing { scrub(to: position / max(duration, 0.001), ended: true) }
+        finishScrubIfNeeded()
         pause()
     }
 
