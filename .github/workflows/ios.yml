@@ -1,0 +1,43 @@
+name: Nagi iPhone
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Nagi/**'
+      - 'Nagi.xcodeproj/**'
+      - 'ci/**'
+      - 'Tests/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nagi-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check Xcode and build unsigned iPhone app
+        run: bash ci/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nagi-unsigned
+          path: output/*.ipa
+          if-no-files-found: error
+          retention-days: 7
+      - name: Check player and media export on iPhone Simulator
+        run: bash ci/check.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Nagi-simulator
+          path: checks/
+          if-no-files-found: ignore
+          retention-days: 3
