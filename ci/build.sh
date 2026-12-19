@@ -1,0 +1,58 @@
+#!/bin/bash
+set -Eeuo pipefail
+cd "$(dirname "$0")/.."
+
+fail() { echo "error: $*" >&2; exit 1; }
+trap 'echo "error: iPhone build failed on line $LINENO" >&2' ERR
+
+# Share toolchain selection with the simulator step on hosted runners.
+if ! xcodebuild -version | grep -Eq '^Xcode 27([.]|$)'; then
+  for dev in /Applications/Xcode*27*.app/Contents/Developer; do
+    [[ -d "$dev" ]] || continue
+    export DEVELOPER_DIR="$dev"
+    if xcodebuild -version | grep -Eq '^Xcode 27([.]|$)'; then
+      if [[ -n "${GITHUB_ENV:-}" ]]; then
+        printf 'DEVELOPER_DIR=%s\n' "$dev" >> "$GITHUB_ENV"
+      fi
+      break
+    fi
+  done
+fi
+version=$(xcodebuild -version)
+echo "$version"
+grep -Eq '^Xcode 27([.]|$)' <<< "$version" || fail "Xcode 27 is required."
+sdk=$(xcrun --sdk iphoneos --show-sdk-version)
+echo "iPhoneOS SDK $sdk"
+[[ "$sdk" == 27.* ]] || fail "Expected an iPhoneOS 27 SDK."
+
+tmp=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/nagi-device.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+xcodebuild -project Nagi.xcodeproj -scheme Nagi -configuration Release \
+  -destination 'generic/platform=iOS' -sdk iphoneos -derivedDataPath "$tmp/BuildData" \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+  -quiet build
+
+app="$tmp/BuildData/Build/Products/Release-iphoneos/Nagi.app"
+info="$app/Info.plist"
+[[ -x "$app/Nagi" ]] || fail "Missing Nagi iPhone executable"
+[[ -s "$app/Assets.car" ]] || fail "Missing compiled AppIcon.icon asset catalog"
+[[ ! -e "$app/embedded.mobileprovision" && ! -e "$app/_CodeSignature" ]] || fail "Expected unsigned build"
+plutil -lint "$info"
+property() { /usr/libexec/PlistBuddy -c "Print :$1" "$info"; }
+[[ "$(property CFBundleIdentifier)" == org.nagiplayer.ios ]] || fail "Bundle identifier mismatch"
+[[ "$(property CFBundleShortVersionString)" == 1.0.0 ]] || fail "Version mismatch"
+[[ "$(property DTPlatformName)" == iphoneos ]] || fail "Incorrect platform"
+[[ "$(property CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName)" == AppIcon ]] || fail "Missing AppIcon in Info.plist"
+xcrun lipo "$app/Nagi" -verify_arch arm64
+echo "Verified org.nagiplayer.ios 1.0.0, arm64, AppIcon"
+if xcrun assetutil --info "$app/Assets.car" > "$tmp/assets.json"; then
+  grep -E '"(Name|AssetType)"' "$tmp/assets.json" | sed -n '1,25p' || true
+fi
+
+mkdir -p "$tmp/Payload" output
+ditto --norsrc --noextattr --noqtn "$app" "$tmp/Payload/Nagi.app"
+ipa="output/Nagi-1.0.0-unsigned.ipa"
+(cd "$tmp" && /usr/bin/zip -qry Nagi.ipa Payload)
+unzip -tq "$tmp/Nagi.ipa"
+mv "$tmp/Nagi.ipa" "$ipa"
+shasum -a 256 "$ipa"
