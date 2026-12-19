@@ -6,11 +6,17 @@ fail() { echo "error: $*" >&2; exit 1; }
 trap 'echo "error: iPhone build failed on line $LINENO" >&2' ERR
 
 # Share toolchain selection with the simulator step on hosted runners.
-if ! xcodebuild -version | grep -Eq '^Xcode 27([.]|$)'; then
+# Read both output lines before matching. An early-exiting grep can break xcodebuild's pipe.
+is_xcode_27() {
+  local report
+  report="$(xcodebuild -version)" || return 1
+  grep -Eq '^Xcode 27([.]|$)' <<< "$report"
+}
+if ! is_xcode_27; then
   for dev in /Applications/Xcode*27*.app/Contents/Developer; do
     [[ -d "$dev" ]] || continue
     export DEVELOPER_DIR="$dev"
-    if xcodebuild -version | grep -Eq '^Xcode 27([.]|$)'; then
+    if is_xcode_27; then
       if [[ -n "${GITHUB_ENV:-}" ]]; then
         printf 'DEVELOPER_DIR=%s\n' "$dev" >> "$GITHUB_ENV"
       fi
