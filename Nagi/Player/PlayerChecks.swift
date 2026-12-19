@@ -131,11 +131,16 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
     func signal(_ name: String, _ value: String) {
         try? value.write(to: folder.appendingPathComponent(name + ".txt"), atomically: true, encoding: .utf8)
     }
-    @MainActor func capture(_ screen: ProbeScreen, name: String) async throws {
-        ProbeScreen.requests.send(screen)
-        try await Task.sleep(for: .milliseconds(800))
-        signal("capture-" + name, "ready")
-        try await Task.sleep(for: .milliseconds(850))
+    @MainActor func capture(_ screen: ProbeScreen? = nil, name: String) async throws {
+        if let screen { ProbeScreen.requests.send(screen) }
+        try await Task.sleep(for: .milliseconds(900))
+        // simctl can take several seconds on a cold host. Keep this scene
+        // visible until the capture has actually completed.
+        let marker = folder.appendingPathComponent("capture-" + name + ".txt")
+        try Data("ready".utf8).write(to: marker, options: .atomic)
+        while FileManager.default.fileExists(atPath: marker.path) {
+            try await Task.sleep(for: .milliseconds(125))
+        }
     }
     do {
         try checkFeedback()
@@ -149,8 +154,7 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
               swipe.target(120) == 66, swipe.target(-120) == 54 else {
             throw CheckError("Relative seek mapping or boundary clamp failed")
         }
-        try await Task.sleep(for: .milliseconds(500))
-        signal("library", "ready")
+        try await capture(name: "library")
         try await checkSubtitles(SubtitleController(), item: AVPlayerItem(url: one.url), movie: one)
         let time = CMTime(value: 2, timescale: 1)
         let caption = SubtitleSnapshot(text: "你好\nこんにちは", style: SubtitleStyle())
@@ -192,8 +196,7 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         guard !player.playing && !player.scrubbing && player.landscape else { throw CheckError("Scrub changed play state") }
         try await Task.sleep(for: .milliseconds(900))
         let nativeRotation = beganWide && wentTall && windowIsWide()
-        signal("ready", "1")
-        try await Task.sleep(for: .seconds(1))
+        try await capture(name: "player")
         try await capture(.captions, name: "captions")
         try await capture(.speed, name: "speed")
         try await capture(.options, name: "options")
