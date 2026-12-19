@@ -177,11 +177,24 @@ final class VideoLibrary: ObservableObject {
     var roots: [LibraryFolder] {
         let local = documents.folders[LibraryFolder.localID] ?? LibraryFolder(
             id: LibraryFolder.localID, name: "Nagi", modified: .distantPast, unavailable: true)
-        return [local] + saved.map { root in
+        return [local] + mounts
+    }
+
+    private var mounts: [LibraryFolder] {
+        saved.map { root in
             index.folders[root.id] ?? LibraryFolder(id: root.id, name: root.title,
                                                      modified: .distantPast, unavailable: true)
         }
     }
+
+    // Flatten only the presentation. Files keep their parent IDs, queue, and history.
+    var homeFolders: [LibraryFolder] {
+        let children = documents.folders[LibraryFolder.localID]?.children ?? []
+        return children.compactMap { documents.folders[$0] } + mounts
+    }
+    var homeVideos: [Movie] { documents.folders[LibraryFolder.localID]?.videos ?? [] }
+    func isMount(_ id: String) -> Bool { saved.contains { $0.id == id } }
+
     var recent: [Movie] {
         history.sorted { $0.value.date > $1.value.date }.compactMap { item in
             guard let movie = documents.movies[item.key] ?? index.movies[item.key],
@@ -267,7 +280,7 @@ final class VideoLibrary: ObservableObject {
     }
 
     func mount(_ urls: [URL], replacing id: String? = nil) {
-        guard id != LibraryFolder.localID else { return }
+        if let id, !isMount(id) { return }
         let local = URL.documentsDirectory.resolvingSymlinksInPath().standardizedFileURL.path
         for url in urls {
             let access = FolderAccess(url)

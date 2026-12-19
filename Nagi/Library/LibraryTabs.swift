@@ -30,6 +30,9 @@ struct LibraryTabs: View {
     @EnvironmentObject var library: VideoLibrary
     @Environment(\.scenePhase) private var phase
     @State private var page: LibraryPage = .folders
+    @State private var returnPage: LibraryPage = .folders
+    @State private var requestFocus = false
+    @State private var folderPath: [String] = []
     @State private var picking = false
     @State private var pickedFolder: URL?
     @State private var replaceID: String?
@@ -55,7 +58,7 @@ struct LibraryTabs: View {
     var body: some View {
         TabView(selection: $page) {
             Tab("文件夹", systemImage: "folder", value: LibraryPage.folders) {
-                NavigationStack {
+                NavigationStack(path: $folderPath) {
                     FolderScreen(folderID: nil, actions: actions)
                         .navigationDestination(for: String.self) { id in
                             FolderScreen(folderID: id, actions: actions)
@@ -70,17 +73,22 @@ struct LibraryTabs: View {
             }
             Tab(value: LibraryPage.search, role: .search) {
                 NavigationStack {
-                    MovieSearch(query: query, order: order, actions: actions)
-                        .navigationTitle("搜索")
+                    MovieSearch(query: $query, requestFocus: $requestFocus, order: order, actions: actions) {
+                        page = returnPage
+                    }
+                    .navigationTitle("搜索")
+                    .toolbar(.hidden, for: .tabBar)
                 }
             }
         }
-        // The system activates the keyboard and restores the previous tab on cancel.
-        // Dismissing just the keyboard must not pop the current search.
-        .searchable(text: $query, prompt: "搜索全部文件夹")
-        .tabViewSearchActivation(.searchTabSelection)
-        .onChange(of: page) { _, current in
-            if current != .search { query = "" }
+        // Only the dedicated tab owns a search field. A keyboard dismissal is not a tab change.
+        .onChange(of: page) { previous, current in
+            requestFocus = current == .search
+            if current == .search {
+                returnPage = previous
+            } else {
+                query = ""
+            }
         }
         .task { library.start() }
         .onChange(of: phase) { previous, next in
@@ -124,34 +132,27 @@ private struct FolderScreen: View {
     @AppStorage(NagiKeys.ascending) private var ascending = true
     let folderID: String?
     let actions: VideoActions
-    private var folder: LibraryFolder? { folderID.flatMap { library.folder($0) } }
+    private var folder: LibraryFolder? { library.folder(folderID ?? LibraryFolder.localID) }
     private var order: LibraryOrder { .init(key: sort, ascending: ascending) }
     private var folders: [LibraryFolder] {
-        if folderID == nil { return order.folders(library.roots) }
+        if folderID == nil { return order.folders(library.homeFolders) }
         return order.folders(folder?.children.compactMap { library.folder($0) } ?? [])
     }
 
     var body: some View {
         let children = folders
-        let movies = order.videos(folder?.videos ?? [])
+        let movies = order.videos(folderID == nil ? library.homeVideos : (folder?.videos ?? []))
         ScrollView {
             if !children.isEmpty || !movies.isEmpty {
-                LibraryItems(folders: children, movies: movies, grid: grid,
-                             isRoot: folderID == nil, actions: actions)
-                if folderID == nil, children.count == 1, let local = children.first,
-                   local.isLocalRoot, local.count == 0, !library.scanning {
-                    VStack(spacing: 14) {
-                        Text("将视频放入「文件」→「我的 iPhone」→「Nagi」，或选择其他文件夹原地播放。")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Button("选择文件夹") { actions.add(nil) }
-                            .buttonStyle(.glassProminent)
-                    }
-                    .frame(maxWidth: 320)
-                    .padding(.horizontal, 24)
-                    .padding(.top, 36)
+                LibraryItems(folders: children, movies: movies, grid: grid, actions: actions)
+                if folderID == nil, movies.isEmpty, children.count == 1,
+                   let starter = children.first, starter.id == LibraryFolder.localID + "/视频",
+                   starter.count == 0, !starter.unavailable, !library.scanning {
+                    Text("将视频放入「文件」中的「我的 iPhone」→「Nagi」，或轻点右上角的加号选择其他文件夹。")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: 320).padding(24)
                 }
             } else {
                 Color.clear.frame(height: 1)
@@ -164,14 +165,23 @@ private struct FolderScreen: View {
                 } else if folder == nil || folder?.unavailable == true {
                     ContentUnavailableView("文件夹不可用", systemImage: "folder.badge.questionmark",
                                            description: Text("请检查文件夹位置和访问权限。"))
-                } else if folder?.isLocalRoot == true {
-                    ContentUnavailableView("没有视频", systemImage: "film",
-                        description: Text("在「文件」中，将视频放入「我的 iPhone」下的 Nagi 文件夹。"))
+                } else if folderID == nil {
+                    ContentUnavailableView {
+                        Label("还没有视频", systemImage: "film")
+                    } description: {
+                        Text("在「文件」中，将视频放入「我的 iPhone」下的 Nagi 文件夹，或选择其他文件夹原地播放。")
+                    } actions: {
+                        Button("选择文件夹") { actions.add(nil) }
+                            .buttonStyle(.glassProminent)
+                    }
                 } else {
                     ContentUnavailableView("没有视频", systemImage: "film",
                                            description: Text("添加视频后，下拉即可刷新。"))
                 }
             }
+        }
+        .background {
+            if grid { FolderBackdrop() }
         }
         .refreshable { await library.waitForRefresh() }
         .navigationTitle(folderID == nil ? "文件夹" : (folder?.name ?? "文件夹"))
@@ -245,15 +255,18 @@ private struct RecentsScreen: View {
 private struct MovieSearch: View {
     @EnvironmentObject private var library: VideoLibrary
     @AppStorage(NagiKeys.grid) private var grid = true
-    let query: String
+    @Binding var query: String
+    @Binding var requestFocus: Bool
+    @FocusState private var focused: Bool
     let order: LibraryOrder
     let actions: VideoActions
+    let close: () -> Void
 
     var body: some View {
         let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let matches = order.videos(library.find(key))
         ScrollView {
-            LibraryItems(folders: [], movies: matches, grid: grid, isRoot: false, actions: actions, showLocation: true)
+            LibraryItems(folders: [], movies: matches, grid: grid, actions: actions, showLocation: true)
         }
         .scrollDismissesKeyboard(.interactively)
         .overlay {
@@ -262,6 +275,43 @@ private struct MovieSearch: View {
                 else { ContentUnavailableView.search(text: key) }
             }
         }
+        .safeAreaInset(edge: .bottom) {
+            HStack(spacing: 10) {
+                HStack(spacing: 9) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("搜索全部文件夹", text: $query)
+                        .focused($focused)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.search)
+                        .onSubmit { focused = false }
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 50)
+                .glassEffect(.regular, in: .capsule)
+                Button {
+                    focused = false
+                    close()
+                } label: {
+                    Image(systemName: "xmark").font(.body.weight(.medium))
+                        .frame(width: 50, height: 50)
+                        .contentShape(Circle())
+                        .glassEffect(.regular.interactive(), in: .circle)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭搜索")
+            }
+            .padding(.horizontal, 16).padding(.vertical, 8)
+        }
+        .task(id: requestFocus) {
+            guard requestFocus else { return }
+            // Wait for the tab transition to install the field. Consume once per entry.
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, requestFocus else { return }
+            focused = true
+            requestFocus = false
+        }
+        .accessibilityAction(.escape) { close() }
     }
 }
 
@@ -270,18 +320,19 @@ private struct LibraryItems: View {
     let folders: [LibraryFolder]
     let movies: [Movie]
     let grid: Bool
-    let isRoot: Bool
     let actions: VideoActions
     var showLocation = false
 
     var body: some View {
-        let columns = grid ? [GridItem(.adaptive(minimum: 135, maximum: 235), spacing: 14, alignment: .top)] : [GridItem(.flexible())]
+        let columns = grid ? Array(repeating: GridItem(.flexible(), spacing: 14, alignment: .top), count: 2)
+                           : [GridItem(.flexible())]
         LazyVGrid(columns: columns, alignment: .leading, spacing: grid ? 19 : 0) {
             ForEach(folders) { item in
-                folderLink(item)
+                let mounted = library.isMount(item.id)
+                folderLink(item, mounted: mounted)
                     .buttonStyle(.plain)
                     .contextMenu {
-                        if isRoot && !item.isLocalRoot {
+                        if mounted {
                             if item.unavailable {
                                 Button("重新授权", systemImage: "folder.badge.plus") { actions.add(item.id) }
                             }
@@ -303,54 +354,95 @@ private struct LibraryItems: View {
         .padding(.vertical, 12)
     }
 
-    @ViewBuilder private func folderLink(_ item: LibraryFolder) -> some View {
+    @ViewBuilder private func folderLink(_ item: LibraryFolder, mounted: Bool) -> some View {
         if item.unavailable {
             Button {
-                if isRoot && !item.isLocalRoot { actions.add(item.id) }
+                if mounted { actions.add(item.id) }
                 else { library.refresh() }
-            } label: { FolderCell(item: item, grid: grid, isRoot: isRoot, busy: library.scanning) }
+            } label: { FolderCell(item: item, grid: grid, mounted: mounted, busy: library.scanning) }
                 .disabled(library.scanning)
         } else {
             NavigationLink(value: item.id) {
-                FolderCell(item: item, grid: grid, isRoot: isRoot, busy: false)
+                FolderCell(item: item, grid: grid, mounted: mounted, busy: false)
             }
         }
+    }
+}
+
+private struct FolderBackdrop: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        let dark = scheme == .dark
+        ZStack {
+            Color(uiColor: .systemBackground)
+            if !reduceTransparency {
+                LinearGradient(colors: [
+                    Color(red: 0.32, green: 0.68, blue: 1).opacity(dark ? 0.20 : 0.22),
+                    Color(red: 0.60, green: 0.57, blue: 1).opacity(dark ? 0.13 : 0.08),
+                    Color(red: 1, green: 0.60, blue: 0.76).opacity(dark ? 0.07 : 0.16)
+                ], startPoint: .topLeading, endPoint: .bottomTrailing)
+            }
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
     }
 }
 
 private struct FolderCell: View {
     let item: LibraryFolder
     let grid: Bool
-    let isRoot: Bool
+    let mounted: Bool
     let busy: Bool
 
-    var body: some View {
-        let layout = grid ? AnyLayout(VStackLayout(alignment: .center, spacing: 4)) : AnyLayout(HStackLayout(spacing: 14))
-        layout {
-            Image(systemName: item.unavailable && !busy ? "folder.badge.questionmark" : "folder.fill")
-                .resizable()
-                .scaledToFit()
-                .foregroundStyle(Color.accentColor.gradient)
-                .frame(width: grid ? 96 : 48, height: grid ? 86 : 40)
-            VStack(alignment: grid ? .center : .leading, spacing: 3) {
-                Text(item.name).font(.body).lineLimit(1).truncationMode(.middle)
+    private var icon: some View {
+        Image(systemName: item.unavailable && !busy ? "folder.badge.questionmark" : "folder.fill")
+            .resizable().scaledToFit()
+            .foregroundStyle(Color.blue.gradient)
+            .frame(width: grid ? 28 : 48, height: grid ? 24 : 40)
+    }
+
+    private var title: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(item.name)
+                .font(grid ? .subheadline.weight(.semibold) : .body)
+                .foregroundStyle(.primary)
+                .lineLimit(1).truncationMode(.middle)
+            Group {
                 if busy {
-                    Text("正在读取…").font(.caption).foregroundStyle(.secondary)
+                    Text("正在读取…")
                 } else if item.unavailable {
-                    Text(isRoot && !item.isLocalRoot ? "轻点重新授权" : "轻点重试").font(.caption).foregroundStyle(.orange)
-                } else if item.isLocalRoot {
-                    Text("我的 iPhone · \(item.count) 个视频").font(.caption).foregroundStyle(.secondary)
+                    Text(mounted ? "轻点重新授权" : "轻点重试").foregroundStyle(.orange)
                 } else {
-                    Text("\(item.count) 个视频").font(.caption).foregroundStyle(.secondary)
+                    Text("\(item.count) 个视频")
                 }
             }
-            if !grid {
+            .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    var body: some View {
+        if grid {
+            VStack(alignment: .leading, spacing: 0) {
+                icon
+                Spacer(minLength: 20)
+                title
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, minHeight: 120, alignment: .leading)
+            .contentShape(.interaction, .rect(cornerRadius: 20))
+            .contentShape(.contextMenuPreview, .rect(cornerRadius: 20))
+            .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 20))
+        } else {
+            HStack(spacing: 14) {
+                icon
+                title
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
             }
+            .contentShape(Rectangle())
         }
-        .frame(maxWidth: .infinity)
-        .contentShape(Rectangle())
     }
 }
 
