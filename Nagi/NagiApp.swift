@@ -71,21 +71,18 @@ struct NagiApp: App {
     }
 }
 
+/// Present in the library's coordinate space so UIKit never slides the scrim.
 struct MovieInfoSheet: View {
     let url: URL
-    @Environment(\.dismiss) private var dismiss
+    let close: () -> Void
     @State private var details: MovieMetadata?
+
     var body: some View {
-        ZStack {
-            if let details {
-                MovieInfoPanel(metadata: details, close: { dismiss() })
-            } else {
-                ProgressView().controlSize(.large).padding(24).glassEffect()
+        MovieInfoPanel(metadata: details, close: close)
+            .task(id: url) {
+                let result = await MovieMetadata.load(url: url)
+                if !Task.isCancelled { details = result }
             }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .presentationBackground(.clear)
-        .task { details = await MovieMetadata.load(url: url) }
     }
 }
 
