@@ -435,11 +435,12 @@ final class VideoLibrary: ObservableObject {
         history = history.filter { !ids.contains($0.key) && $0.value.sharedPath != movie.storageID }
         saveHistory()
     }
-    func clearHistory() {
+    func clearHistory(onSuccess: @escaping @MainActor @Sendable () -> Void) {
+        guard hasHistory else { return }
         history.removeAll()
-        saveHistory()
+        saveHistory(onSuccess: onSuccess)
     }
-    private func saveHistory() {
+    private func saveHistory(onSuccess: (@MainActor @Sendable () -> Void)? = nil) {
         let snapshot = history
         let destination = historyURL
         writer.async {
@@ -447,6 +448,7 @@ final class VideoLibrary: ObservableObject {
                 try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
                 let bytes = try JSONEncoder().encode(snapshot)
                 try bytes.write(to: destination, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                if let onSuccess { DispatchQueue.main.async { onSuccess() } }
             } catch {
                 DispatchQueue.main.async { self.notice = "播放记录保存失败，请检查设备剩余空间。" }
             }

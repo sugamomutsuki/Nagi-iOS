@@ -11,7 +11,7 @@ private extension View {
 }
 
 private struct VideoActions {
-    let play: (Movie) -> Void
+    let play: (Movie, MovieSource) -> Void
     let info: (Movie) -> Void
     let add: (String?) -> Void
     let remove: (LibraryFolder) -> Void
@@ -49,13 +49,14 @@ struct LibraryTabs: View {
     @FocusState private var searchFocused: Bool
     @AppStorage(NagiKeys.sort) private var sort = "name"
     @AppStorage(NagiKeys.ascending) private var ascending = true
-    let play: (Movie, [Movie]) -> Void
+    let play: (Movie, [Movie], MovieSource) -> Void
 
     private var order: LibraryOrder { .init(key: sort, ascending: ascending) }
     private var actions: VideoActions {
-        VideoActions(play: { movie in
+        VideoActions(play: { movie, source in
+            searchFocused = false
             let queue = library.folder(movie.parentID)?.videos ?? [movie]
-            play(movie, order.videos(queue))
+            play(movie, order.videos(queue), source)
         }, info: { movie in
             searchFocused = false
             details = movie
@@ -255,6 +256,7 @@ private struct FolderScreen: View {
 private struct RecentsScreen: View {
     @EnvironmentObject private var library: VideoLibrary
     @State private var clear = false
+    @State private var haptics = PlaybackHaptics()
     let actions: VideoActions
 
     var body: some View {
@@ -283,7 +285,9 @@ private struct RecentsScreen: View {
             }
         }
         .alert("清空所有播放记录？", isPresented: $clear) {
-            Button("清空", role: .destructive) { library.clearHistory() }
+            Button("清空", role: .destructive) {
+                library.clearHistory { [haptics] in haptics.success() }
+            }
             Button("取消", role: .cancel) {}
         } message: {
             Text("同时清除所有影片的续播进度，原文件会保留。")
@@ -466,6 +470,7 @@ private struct FolderCell: View {
 
 private struct VideoCell: View {
     @EnvironmentObject private var library: VideoLibrary
+    @State private var source = MovieSource()
     let movie: Movie
     let grid: Bool
     let recent: Bool
@@ -485,9 +490,9 @@ private struct VideoCell: View {
 
     var body: some View {
         let layout = grid ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 12))
-        Button { actions.play(movie) } label: {
+        Button { actions.play(movie, source) } label: {
             layout {
-                VideoPoster(movie: movie)
+                VideoPoster(movie: movie, source: source)
                     .aspectRatio(16 / 9, contentMode: .fit)
                     .frame(width: grid ? nil : 112)
                     .overlay(alignment: .bottom) {
@@ -519,6 +524,13 @@ private struct VideoCell: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        #if DEBUG && targetEnvironment(simulator)
+        .onReceive(ProbeScreen.requests) { event in
+            if case .openHomeMovie(let name) = event, movie.name == name, !recent, !showLocation {
+                actions.play(movie, source)
+            }
+        }
+        #endif
         .contextMenu {
             Button("影片信息", systemImage: "info.circle") { actions.info(movie) }
             if recent {

@@ -3,8 +3,49 @@ import CryptoKit
 import SwiftUI
 import UIKit
 
+/// Measure at tap and again after portrait layout. Recents can reorder while
+/// playing and a search result can move when its keyboard closes.
+@MainActor
+final class MovieSource {
+    weak var anchor: UIView?
+    var image: UIImage?
+    var movieID: String?
+
+    func visibleFrame(for movie: Movie, in window: UIWindow) -> CGRect? {
+        guard movieID == movie.id, let anchor, anchor.window === window else { return nil }
+        let rect = anchor.convert(anchor.bounds, to: window)
+        guard !rect.isEmpty, window.bounds.contains(CGPoint(x: rect.midX, y: rect.midY)) else { return nil }
+        var node: UIView? = anchor
+        while let view = node, view !== window {
+            if view.isHidden || view.alpha < 0.01 { return nil }
+            if view.clipsToBounds, !view.convert(view.bounds, to: window).intersects(rect) { return nil }
+            node = view.superview
+        }
+        return rect
+    }
+}
+
+private struct SourceAnchor: UIViewRepresentable {
+    let source: MovieSource
+    let movieID: String
+    let image: UIImage?
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        source.anchor = view
+        source.movieID = movieID
+        source.image = image
+    }
+}
+
 struct VideoPoster: View {
     let movie: Movie
+    let source: MovieSource
     @State private var poster: PosterFrame?
 
     private var identity: String {
@@ -31,6 +72,7 @@ struct VideoPoster: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .background(SourceAnchor(source: source, movieID: movie.id, image: current?.image))
             .overlay(alignment: .bottomTrailing) {
                 if let duration = current?.duration {
                     Text(duration)
