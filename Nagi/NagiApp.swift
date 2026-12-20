@@ -53,13 +53,28 @@ struct NagiApp: App {
 
     var body: some Scene {
         WindowGroup {
-            LibraryTabs { movie, queue in
-                session = PlaybackSession(movie, queue: queue, library: library)
+            LibraryTabs { movie, queue, source in
+                guard session == nil else { return }
+                session = PlaybackSession(movie, queue: queue, library: library, source: source)
             }
             .environmentObject(library)
-            .fullScreenCover(item: $session) { playback in
-                PlayerScreen(session: playback)
+            .modifier(PortraitLibraryLayout())
+            .allowsHitTesting(session == nil)
+            .accessibilityHidden(session != nil)
+            // Keep the original navigation stack and its live thumbnail underneath
+            // the player. A modal slide would race both scene rotations.
+            .overlay {
+                if let playback = session {
+                    PlayerScreen(session: playback) {
+                        if session === playback { session = nil }
+                    }
+                    .id(playback.id)
+                    .ignoresSafeArea()
+                    .transition(.identity)
+                }
             }
+            .statusBarHidden(session != nil)
+            .persistentSystemOverlays(session == nil ? .automatic : .hidden)
             #if DEBUG && targetEnvironment(simulator)
             .task {
                 if ProcessInfo.processInfo.arguments.contains("-NagiProbe") {
