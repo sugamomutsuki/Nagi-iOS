@@ -87,11 +87,24 @@ struct LibraryTabs: View {
                     MovieSearch(query: query, order: order, actions: actions) {
                         if page == .search { page = returnPage }
                     }
-                    .navigationTitle("搜索")
+                    // Keep the title in a fixed slot as the bottom search field expands.
+                    .navigationTitle("")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .principal) {
+                            Text("搜索")
+                                .font(.headline)
+                                .opacity(searchFocused ? 0 : 1)
+                                .animation(.easeInOut(duration: 0.2), value: searchFocused)
+                                .accessibilityAddTraits(.isHeader)
+                                .accessibilityHidden(searchFocused)
+                        }
+                    }
                 }
                 // A TabView-wide field can also appear when pulling down other pages.
                 .searchable(text: $query, prompt: "搜索全部文件夹")
                 .searchFocused($searchFocused)
+                .searchPresentationToolbarBehavior(.avoidHidingContent)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             }
@@ -114,6 +127,8 @@ struct LibraryTabs: View {
             case .recent: page = .recent
             case .settings: page = .settings
             case .search: page = .search
+            case .searchText(let text): query = text
+            case .focusSearch(let focused): searchFocused = focused
             case .library: page = .folders
             default: break
             }
@@ -319,7 +334,11 @@ private struct MovieSearch: View {
         }
         #endif
         .overlay {
-            if !key.isEmpty && matches.isEmpty {
+            if key.isEmpty {
+                ContentUnavailableView("搜索影片", systemImage: "magnifyingglass",
+                                       description: Text("输入影片名称以搜索所有文件夹"))
+                    .allowsHitTesting(false)
+            } else if matches.isEmpty {
                 if library.scanning { ProgressView() }
                 else { ContentUnavailableView.search(text: key) }
             }
