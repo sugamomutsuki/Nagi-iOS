@@ -87,6 +87,7 @@ struct MovieInfoSheet: View {
 }
 
 struct SettingsView: View {
+    @State private var feedback = PlaybackHaptics()
     @AppStorage(NagiKeys.grid) private var grid = true
     @AppStorage(NagiKeys.sort) private var sort = "name"
     @AppStorage(NagiKeys.ascending) private var ascending = true
@@ -103,7 +104,7 @@ struct SettingsView: View {
                 Toggle(isOn: $resume) { Label("自动续播", systemImage: "play.circle") }
                 Toggle(isOn: $ambient) { Label("氛围模式", systemImage: "light.max") }
                 Toggle(isOn: $haptics) { Label("播放触觉反馈", systemImage: "waveform") }
-                Picker(selection: $mode) {
+                Picker(selection: feedback.choice($mode)) {
                     ForEach(EndMode.allCases, id: \.self) { Text($0.title).tag($0) }
                 } label: { Label("播放模式", systemImage: "repeat") }
                 Picker(selection: $holdRate) {
