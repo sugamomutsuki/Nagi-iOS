@@ -248,11 +248,11 @@ private func checkTactileFeedback() throws {
 }
 
 @MainActor
-private func checkControlHiding(_ player: PlaybackSession) async throws {
+private func checkControlHiding(_ player: PlaybackSession) async throws -> Duration {
     let prefs = UserDefaults.standard
     let key = NagiKeys.controlHideDelay
     guard prefs.integer(forKey: key) == 5, ControlHideDelay.defaultValue == .five,
-          ControlHideDelay.allCases.map(\.rawValue) == [3, 5, 10, 0],
+          ControlHideDelay.allCases.map(\.rawValue) == [2, 3, 5, 10, 0],
           ControlHideDelay.never.rawValue == 0, ControlHideDelay.never.duration == nil,
           ControlHideDelay.allCases.filter({ $0 != .never }).allSatisfy({ $0.duration == .seconds($0.rawValue) }) else {
         throw CheckError("Wrong controls timeout options or default")
@@ -266,7 +266,7 @@ private func checkControlHiding(_ player: PlaybackSession) async throws {
     }
 
     // Rewind between timing checks on the eight-second fixture. Allow for
-    // scheduling delays while distinguishing the three and five second timers.
+    // scheduling delays while distinguishing the two, three and five second timers.
     let oldRate = player.rate
     defer {
         player.pause()
@@ -284,10 +284,19 @@ private func checkControlHiding(_ player: PlaybackSession) async throws {
     guard player.playing, initialDelay >= .milliseconds(4900), initialDelay < .seconds(8) else {
         throw CheckError("Unexpected default controls timeout: \(initialDelay)")
     }
+    prefs.set(ControlHideDelay.two.rawValue, forKey: key)
+    let shortStart = ContinuousClock.now
+    ProbeScreen.requests.send(.tapMovie)
+    try await expectControls(true, "Tap did not reveal controls for two-second timeout")
+    try await expectControls(false, "Two-second timeout did not hide the controls")
+    let shortDelay = ContinuousClock.now - shortStart
+    guard player.playing, shortDelay >= .milliseconds(1900), shortDelay < .milliseconds(2900) else {
+        throw CheckError("Unexpected two-second controls timeout: \(shortDelay)")
+    }
     player.pause()
     player.skip(-10)
     prefs.set(ControlHideDelay.three.rawValue, forKey: key)
-    try await waitFor("Could not rewind after default timeout") { player.player.currentTime().seconds < 1 }
+    try await waitFor("Could not rewind after short timeout") { player.player.currentTime().seconds < 1 }
     try await expectControls(true, "Pause did not reveal controls")
     player.toggle()
     try await Task.sleep(for: .milliseconds(300))
@@ -316,6 +325,7 @@ private func checkControlHiding(_ player: PlaybackSession) async throws {
     try await expectControls(false, "Manual hide failed with Never")
     ProbeScreen.requests.send(.tapMovie)
     try await expectControls(true, "Manual reveal failed with Never")
+    return shortDelay
 }
 
 @MainActor
@@ -509,7 +519,7 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         ProbeScreen.requests.send(.close)
         try await checkSnapshotFeedback(player)
         guard abs(VideoLibrary().resumeTime(for: one) - 4) < 0.1 else { throw CheckError("History persistence failed") }
-        try await checkControlHiding(player)
+        let shortDelay = try await checkControlHiding(player)
         try checkAudioResume(player)
         guard !player.hold(true), !player.holding else { throw CheckError("Hold while paused") }
         player.toggle()
@@ -562,7 +572,7 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         try await capture(name: "home-return")
         try checkNavigation("home-return")
         try await checkClearFeedback(library, movie: home)
-        signal("probe","PASS • controls auto-hide options, pause, menu, never, manual toggle, grid playback, portrait return after queue and grid, clear history persistence and haptic gating, shared clock and symbols, audio route changes, interruptions, nested mounts, autoplay resume, end clamp, native scene rotation=\(nativeRotation), isolated search, feedback gating, selection, subtitle detents, shutter and save failure, relative seek, seek bursts and reversal, temporary rate transitions, subtitle parsing, matching, bilingual display, offset, memory, manual import, original and subtitled PNG, home contents, media metadata, UIKit picker configuration and callbacks, Documents discovery and refresh, local identity, duplicate prevention, bookmark restore, unmount, search, history, playback, orientation, seek preview, speed, loop, next, stop")
+        signal("probe","PASS • controls auto-hide options (2s observed: \(shortDelay)), pause, menu, never, manual toggle, grid playback, portrait return after queue and grid, clear history persistence and haptic gating, shared clock and symbols, audio route changes, interruptions, nested mounts, autoplay resume, end clamp, native scene rotation=\(nativeRotation), isolated search, feedback gating, selection, subtitle detents, shutter and save failure, relative seek, seek bursts and reversal, temporary rate transitions, subtitle parsing, matching, bilingual display, offset, memory, manual import, original and subtitled PNG, home contents, media metadata, UIKit picker configuration and callbacks, Documents discovery and refresh, local identity, duplicate prevention, bookmark restore, unmount, search, history, playback, orientation, seek preview, speed, loop, next, stop")
     } catch {
         signal("probe","FAIL • " + error.localizedDescription + " " + String(describing: error))
     }
