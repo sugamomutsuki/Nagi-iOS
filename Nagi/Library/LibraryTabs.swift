@@ -87,24 +87,11 @@ struct LibraryTabs: View {
                     MovieSearch(query: query, order: order, actions: actions) {
                         if page == .search { page = returnPage }
                     }
-                    // Keep the title in a fixed slot as the bottom search field expands.
-                    .navigationTitle("")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .principal) {
-                            Text("搜索")
-                                .font(.headline)
-                                .opacity(searchFocused ? 0 : 1)
-                                .animation(.easeInOut(duration: 0.2), value: searchFocused)
-                                .accessibilityAddTraits(.isHeader)
-                                .accessibilityHidden(searchFocused)
-                        }
-                    }
+                    .toolbar(.hidden, for: .navigationBar)
                 }
                 // A TabView-wide field can also appear when pulling down other pages.
                 .searchable(text: $query, prompt: "搜索全部文件夹")
                 .searchFocused($searchFocused)
-                .searchPresentationToolbarBehavior(.avoidHidingContent)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             }
