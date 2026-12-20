@@ -6,7 +6,10 @@ private enum OverlayPage { case captions, speed, options, info }
 struct PlayerScreen: View {
     @ObservedObject var session: PlaybackSession
     @ObservedObject private var subtitles: SubtitleController
-    @Environment(\.dismiss) private var dismiss
+    private let onClose: () -> Void
+    @State private var presented = false
+    @State private var closing = false
+    @State private var hasFrame = false
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
@@ -20,13 +23,14 @@ struct PlayerScreen: View {
     @State private var swipe: SeekOrigin?
     @State private var jump: PlaybackFeedback?
 
-    init(session: PlaybackSession) {
+    init(session: PlaybackSession, onClose: @escaping () -> Void) {
+        self.onClose = onClose
         self.session = session
         self.subtitles = session.subtitles
     }
 
     private var chrome: Bool {
-        controls && popup == nil && !session.holding && !session.scrubbing && jump == nil
+        presented && !closing && controls && popup == nil && !session.holding && !session.scrubbing && jump == nil
     }
     private var motion: Animation {
         reduced ? .linear(duration: 0.12) : .easeInOut(duration: 0.22)
@@ -36,16 +40,20 @@ struct PlayerScreen: View {
     }
 
     var body: some View {
-        PlayerViewport(landscape: session.landscape) { size, insets in
+        PlayerViewport(session: session, presented: $presented, closing: closing, onClose: onClose) { size, insets in
             content(size, insets: insets)
         }
-        .background(.black)
-        .statusBarHidden(true)
-        .persistentSystemOverlays(.hidden)
+        .allowsHitTesting(presented && !closing)
+        .accessibilityHidden(!presented || closing)
         .environment(\.colorScheme, .dark)
         .onAppear {
-            session.start()
-            scheduleHide()
+            session.start(waitForPresentation: true)
+        }
+        .onChange(of: presented) { _, visible in
+            if visible {
+                session.didPresent()
+                showControls()
+            }
         }
         .onDisappear {
             hideTask?.cancel()
@@ -58,6 +66,7 @@ struct PlayerScreen: View {
             case .speed: openMenu(.speed)
             case .options: openMenu(.options)
             case .close: closeMenu()
+            case .exitPlayer: dismiss()
             default: break
             }
         }
@@ -96,6 +105,13 @@ struct PlayerScreen: View {
         }
     }
 
+    private func dismiss() {
+        guard !closing else { return }
+        closing = true
+        hideTask?.cancel()
+        session.pause() // Keep the last decoded frame attached until the return completes.
+    }
+
     private func content(_ size: CGSize, insets: UIEdgeInsets) -> some View {
         let wide = size.width > size.height
         let side: CGFloat = wide ? max(46, size.width * 0.064, insets.left, insets.right) : 15
@@ -104,9 +120,15 @@ struct PlayerScreen: View {
         let showBar = chrome || session.scrubbing
         let dimming: Double = popup == nil ? (chrome ? 0.19 : 0) : (popup == .info ? 0.19 : 0.22)
         return ZStack {
-            PlaybackSurface(player: session.player, ambient: ambient)
+            PlaybackSurface(player: session.player, ambient: ambient, hasFrame: $hasFrame)
                 .allowsHitTesting(false)
-            if session.ready {
+            if let poster = session.openingPoster, (!hasFrame || !presented), session.errorText == nil, !closing {
+                Image(uiImage: poster)
+                    .resizable().scaledToFit()
+                    .allowsHitTesting(false)
+                    .transition(.opacity.animation(.easeOut(duration: 0.16)))
+            }
+            if session.ready && presented && !closing {
                 SubtitleOverlay(controller: subtitles, session: session, controlsVisible: showBar)
                     .allowsHitTesting(false)
             }
@@ -133,7 +155,7 @@ struct PlayerScreen: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 340).padding(.horizontal, 30)
             } else if !session.ready {
-                ProgressView().controlSize(.large)
+                if presented && !closing { ProgressView().controlSize(.large) }
             } else {
                 transport(size: size).revealed(chrome, reduce: reduced)
             }
@@ -474,7 +496,7 @@ struct PlayerScreen: View {
 
     private func scheduleHide() {
         hideTask?.cancel()
-        guard controls, session.playing, !session.scrubbing, !session.holding, jump == nil,
+        guard presented, !closing, controls, session.playing, !session.scrubbing, !session.holding, jump == nil,
               popup == nil, !voiceOver, session.ready else { return }
         hideTask = Task { @MainActor in
             do { try await Task.sleep(for: .seconds(3.2)) } catch { return }

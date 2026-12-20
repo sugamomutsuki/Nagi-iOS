@@ -9,6 +9,9 @@ final class PlaybackSession: ObservableObject, Identifiable {
     let subtitles = SubtitleController()
     let queue: [Movie]
     let library: VideoLibrary
+    let source: MovieSource?
+    let openingPoster: UIImage?
+    private var waitingForPresentation = false
     @Published private(set) var movie: Movie
     @Published private(set) var metadata = MovieMetadata()
     @Published private(set) var duration = 0.0
@@ -50,10 +53,16 @@ final class PlaybackSession: ObservableObject, Identifiable {
         })
     }
 
-    init(_ movie: Movie, queue: [Movie], library: VideoLibrary) {
+    init(_ movie: Movie, queue: [Movie], library: VideoLibrary, source: MovieSource? = nil) {
+        self.source = source
+        let poster = source?.movieID == movie.id ? source?.image : nil
+        openingPoster = poster
         self.movie = movie
         self.library = library
         self.queue = queue
+        // Posters are already transformed to the video's display orientation.
+        // Start the scene request while AVFoundation loads the playback item.
+        landscape = Self.wantsLandscape(wide: poster.map { $0.size.width > $0.size.height } ?? false)
         player.actionAtItemEnd = .pause
     }
 
@@ -63,8 +72,26 @@ final class PlaybackSession: ObservableObject, Identifiable {
     var holdRate: Double { max(1, UserDefaults.standard.double(forKey: NagiKeys.holdRate)) }
     var speed: Double { holding ? holdRate : rate }
 
-    func start() {
+    private static func wantsLandscape(wide: Bool) -> Bool {
+        let setting = UserDefaults.standard.string(forKey: NagiKeys.orientation)
+        return setting == "wide" || (setting != "tall" && wide)
+    }
+
+    var orientationKnown: Bool {
+        let setting = UserDefaults.standard.string(forKey: NagiKeys.orientation)
+        return openingPoster != nil || metadata.width > 0 || errorText != nil ||
+            setting == "wide" || setting == "tall"
+    }
+
+    func didPresent() {
+        guard waitingForPresentation else { return }
+        waitingForPresentation = false
+        applyRate()
+    }
+
+    func start(waitForPresentation: Bool = false) {
         guard !sessionActive else { return }
+        waitingForPresentation = waitForPresentation
         sessionActive = true
         let audio = AVAudioSession.sharedInstance()
         try? audio.setCategory(.playback, mode: .moviePlayback)
@@ -128,8 +155,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
             let metadata = await MovieMetadata.load(url: next.url)
             guard !Task.isCancelled, let self else { return }
             self.metadata = metadata
-            let orientation = UserDefaults.standard.string(forKey: NagiKeys.orientation)
-            self.landscape = self.rotationOverride ?? (orientation == "wide" || (orientation != "tall" && metadata.isLandscape))
+            self.landscape = self.rotationOverride ?? Self.wantsLandscape(wide: metadata.isLandscape)
             let asset = AVURLAsset(url: next.url)
             guard metadata.duration > 0, metadata.width > 0,
                   (try? await asset.load(.isPlayable)) == true else {
@@ -181,7 +207,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
     }
 
     private func applyRate() {
-        guard sessionActive, !inBackground, ready, !scrubbing, seekWorker == nil, playing else { return }
+        guard sessionActive, !waitingForPresentation, !inBackground, ready, !scrubbing, seekWorker == nil, playing else { return }
         let expected = resumeOutputs
         do {
             try AVAudioSession.sharedInstance().setActive(true)

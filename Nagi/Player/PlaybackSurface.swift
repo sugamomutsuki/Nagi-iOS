@@ -8,9 +8,13 @@ import UIKit
 struct PlaybackSurface: UIViewRepresentable {
     let player: AVPlayer
     let ambient: Bool
+    @Binding var hasFrame: Bool
 
     func makeUIView(context: Context) -> MovieCanvas {
         let canvas = MovieCanvas(frame: .zero)
+        canvas.onFirstFrame = { [binding = $hasFrame] in
+            withAnimation(.easeOut(duration: 0.16)) { binding.wrappedValue = true }
+        }
         canvas.configure(player: player, ambient: ambient)
         return canvas
     }
@@ -20,12 +24,15 @@ struct PlaybackSurface: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ canvas: MovieCanvas, coordinator: ()) {
+        canvas.onFirstFrame = nil
         canvas.configure(player: nil, ambient: false)
     }
 }
 
 final class MovieCanvas: UIView {
     private let video = AVPlayerLayer()
+    var onFirstFrame: (() -> Void)?
+    private var firstFrameObservation: NSKeyValueObservation?
     // Each bar samples its own strip of the same tiny, diffused color map.
     private let nearEdge = CALayer()
     private let farEdge = CALayer()
@@ -55,6 +62,14 @@ final class MovieCanvas: UIView {
         let inside = UIColor.black.withAlphaComponent(0.14).cgColor
         falloff.colors = [outside, inside, inside, outside]
         layer.addSublayer(falloff)
+        firstFrameObservation = video.observe(\.isReadyForDisplay, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async {
+                guard let self, self.video.isReadyForDisplay, self.onFirstFrame != nil else { return }
+                self.firstFrameObservation = nil
+                self.onFirstFrame?()
+                self.onFirstFrame = nil
+            }
+        }
         video.videoGravity = .resizeAspect
         layer.addSublayer(video)
         for notification in [UIApplication.didEnterBackgroundNotification, UIApplication.didBecomeActiveNotification] {

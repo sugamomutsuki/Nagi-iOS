@@ -8,7 +8,7 @@ import UIKit
 // Only the disposable simulator uses these events to capture the real views.
 enum ProbeScreen {
     case details(Movie?), recent, settings, search, cancelSearch, library, captions, subtitleSettings, speed, options, close
-    case searchText(String), focusSearch(Bool)
+    case searchText(String), focusSearch(Bool), openHomeMovie(String), exitPlayer
     @MainActor static let requests = PassthroughSubject<ProbeScreen, Never>()
 }
 
@@ -242,6 +242,58 @@ private func checkTactileFeedback() throws {
 }
 
 @MainActor
+private func checkClearFeedback(_ library: VideoLibrary, movie: Movie) async throws {
+    let prefs = UserDefaults.standard
+    let original = prefs.bool(forKey: NagiKeys.haptics)
+    defer { prefs.set(original, forKey: NagiKeys.haptics) }
+    let haptics = PlaybackHaptics()
+    var events: [PlaybackHaptics.Signal] = []
+    haptics.observeSignal = { events.append($0) }
+    var callbacks = 0
+    let completion: @MainActor @Sendable () -> Void = {
+        callbacks += 1
+        haptics.success()
+    }
+    for enabled in [true, false] {
+        prefs.set(enabled, forKey: NagiKeys.haptics)
+        events.removeAll()
+        library.record(movie, position: 2, duration: 8, finished: false)
+        let expected = callbacks + 1
+        library.clearHistory(onSuccess: completion)
+        library.clearHistory(onSuccess: completion) // No second success for empty history.
+        try await waitFor("Missing history write completion") { callbacks >= expected }
+        guard callbacks == expected, events == (enabled ? [.success] : []),
+              !library.hasHistory, !VideoLibrary().hasHistory, library.resumeTime(for: movie) == 0,
+              FileManager.default.fileExists(atPath: movie.url.path) else {
+            throw CheckError("Clear history persistence, original file or haptics gate failed")
+        }
+    }
+}
+
+@MainActor
+private func movieLayer(in view: UIView) -> AVPlayerLayer? {
+    if view is MovieCanvas {
+        return view.layer.sublayers?.compactMap { $0 as? AVPlayerLayer }.first
+    }
+    for child in view.subviews {
+        if let layer = movieLayer(in: child) { return layer }
+    }
+    return nil
+}
+
+@MainActor
+private func checkPlayerExit(_ player: AVPlayer, in window: UIWindow) async throws {
+    guard player.currentItem != nil else { throw CheckError("No item to close") }
+    ProbeScreen.requests.send(.exitPlayer)
+    // The library must already be portrait when the close action releases the movie.
+    try await waitFor("Player did not close") { player.currentItem == nil }
+    guard window.bounds.height > window.bounds.width else {
+        throw CheckError("Player closed over a landscape library")
+    }
+    try await waitFor("Movie canvas survived dismissal") { movieLayer(in: window) == nil }
+}
+
+@MainActor
 private func checkSnapshotFeedback(_ player: PlaybackSession) async throws {
     // Exercise both outcomes and a rapid second tap without writing to Photos.
     let haptics = PlaybackHaptics()
@@ -413,7 +465,26 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         guard player.finished, library.entry(films[1])?.finished == true else {
             throw CheckError("A redundant seek cleared the completed state")
         }
-        signal("probe","PASS • shared clock and symbols, audio route changes, interruptions, nested mounts, autoplay resume, end clamp, native scene rotation=\(nativeRotation), isolated search, feedback gating, selection, subtitle detents, shutter and save failure, relative seek, seek bursts and reversal, temporary rate transitions, subtitle parsing, matching, bilingual display, offset, memory, manual import, original and subtitled PNG, home contents, media metadata, UIKit picker configuration and callbacks, Documents discovery and refresh, local identity, duplicate prevention, bookmark restore, unmount, search, history, playback, orientation, seek preview, speed, loop, next, stop")
+        guard let window = UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first,
+              let home = library.homeVideos.first else { throw CheckError("Missing home movie or player window") }
+        // The advanced movie has no visible source. Then open an actual grid cell
+        // and close during playback to exercise the thumbnail return path as well.
+        try await checkPlayerExit(player.player, in: window)
+        try await capture(name: "queue-return")
+        ProbeScreen.requests.send(.openHomeMovie(home.name))
+        try await waitFor("Home video did not start in landscape") {
+            guard let layer = movieLayer(in: window), let canvas = layer.superlayer,
+                  canvas.bounds.width > canvas.bounds.height, layer.isReadyForDisplay,
+                  let playing = layer.player, let asset = playing.currentItem?.asset as? AVURLAsset else { return false }
+            return asset.url.lastPathComponent == home.url.lastPathComponent && playing.currentTime().seconds > 0
+        }
+        try await capture(name: "home-player")
+        guard let playing = movieLayer(in: window)?.player else { throw CheckError("Lost home player") }
+        try await checkPlayerExit(playing, in: window)
+        try await capture(name: "home-return")
+        try checkNavigation("home-return")
+        try await checkClearFeedback(library, movie: home)
+        signal("probe","PASS • grid playback, portrait return after queue and grid, clear history persistence and haptic gating, shared clock and symbols, audio route changes, interruptions, nested mounts, autoplay resume, end clamp, native scene rotation=\(nativeRotation), isolated search, feedback gating, selection, subtitle detents, shutter and save failure, relative seek, seek bursts and reversal, temporary rate transitions, subtitle parsing, matching, bilingual display, offset, memory, manual import, original and subtitled PNG, home contents, media metadata, UIKit picker configuration and callbacks, Documents discovery and refresh, local identity, duplicate prevention, bookmark restore, unmount, search, history, playback, orientation, seek preview, speed, loop, next, stop")
     } catch {
         signal("probe","FAIL • " + error.localizedDescription + " " + String(describing: error))
     }
