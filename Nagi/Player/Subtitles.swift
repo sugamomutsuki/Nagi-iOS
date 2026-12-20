@@ -22,6 +22,27 @@ struct SubtitleStyle: Equatable, Codable, Sendable {
 
 private enum SubtitleFiles {
     static let formats: Set<String> = ["srt", "vtt", "ass", "ssa"]
+    static let languages = [
+        "zh": "中文", "chi": "中文", "zho": "中文", "zh-cn": "简体中文", "zh-hans": "简体中文",
+        "chs": "简体中文", "zh-tw": "繁體中文", "zh-hant": "繁體中文", "cht": "繁體中文",
+        "ja": "日本語", "jp": "日本語", "jpn": "日本語", "en": "English", "eng": "English", "ko": "한국어"
+    ]
+    private static let variants: Set<String> = [
+        "简体", "繁体", "繁體", "简中", "繁中", "中文", "简体中文", "繁體中文", "繁体中文",
+        "日语", "日文", "日本語", "英语", "英文", "双语", "中英", "中日",
+        "sdh", "cc", "forced", "default", "signs", "foreign", "full", "hi", "简", "繁"
+    ]
+
+    static func digest(_ value: String) -> String {
+        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func key(for movie: Movie) -> String {
+        // The same file can be reached through more than one mount. A replacement
+        // at that path must not inherit the previous movie's tracks or delay.
+        let stamp = movie.modified.timeIntervalSinceReferenceDate.bitPattern
+        return digest("v2\0\(movie.storageID)\0\(movie.size)\0\(stamp)")
+    }
 
     struct File: Sendable {
         let url: URL
@@ -35,17 +56,47 @@ private enum SubtitleFiles {
             .appendingPathComponent(key, isDirectory: true)
     }
 
+    // Strip only subtitle qualifiers. A longer sibling movie name takes precedence,
+    // even when its final component could itself be a language (e.g. Movie.en.mp4).
+    private static func matches(_ base: String, stem: String, titles: Set<String>) -> Bool {
+        if base == stem { return true }
+        guard base.hasPrefix(stem + ".") else { return false }
+        var prefix = base
+        while prefix != stem {
+            guard !titles.contains(prefix), let dot = prefix.lastIndex(of: ".") else { return false }
+            let tag = String(prefix[prefix.index(after: dot)...]).replacingOccurrences(of: "_", with: "-")
+            guard languages[tag] != nil || variants.contains(tag)
+                    || tag.range(of: #"^[a-z]{2,3}(-[a-z]{2,4}){0,2}$"#, options: .regularExpression) != nil
+            else { return false }
+            prefix.removeSubrange(dot...)
+        }
+        return true
+    }
+
     static func discover(_ movie: Movie, key: String) async -> [File] {
         let stem = movie.name.lowercased()
+        // Only history entries verified against this file's size and timestamp qualify.
+        // Preserve the most recent selection and merge copies from all verified mounts.
+        for id in movie.migratableSubtitleIDs {
+            if Task.isCancelled { return [] }
+            do { try migrate(from: digest(id), to: key) }
+            catch { break } // Leave the old data intact for another attempt.
+        }
         func list(_ directory: URL, imported: Bool) -> [File] {
             var result: [File] = []
             NSFileCoordinator().coordinate(readingItemAt: directory, options: .withoutChanges, error: nil) { url in
-                let files = try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil,
-                                                                        options: [.skipsHiddenFiles])
-                for file in files ?? [] where formats.contains(file.pathExtension.lowercased()) {
+                guard let files = try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil,
+                                                                               options: [.skipsHiddenFiles]) else { return }
+                let titles = Set(files.compactMap { file -> String? in
+                    guard !imported, file.lastPathComponent.lowercased().hasPrefix(stem + "."),
+                          !formats.contains(file.pathExtension.lowercased()),
+                          Movie.isVideoURL(file) else { return nil }
+                    return file.deletingPathExtension().lastPathComponent.lowercased()
+                })
+                for file in files where formats.contains(file.pathExtension.lowercased()) {
                     let candidate = File(url: file, imported: imported)
                     let base = candidate.base.lowercased()
-                    guard imported || base == stem || base.hasPrefix(stem + ".") else { continue }
+                    guard imported || matches(base, stem: stem, titles: titles) else { continue }
                     let flags = try? file.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
                     if flags?.isRegularFile == true, flags?.isSymbolicLink != true {
                         result.append(File(url: directory.appendingPathComponent(file.lastPathComponent), imported: imported))
@@ -61,7 +112,7 @@ private enum SubtitleFiles {
             func priority(_ file: File) -> Int {
                 if file.base.lowercased() == stem { return 0 }
                 let lang = file.base.lowercased().dropFirst(stem.count + 1)
-                if lang.hasPrefix("zh") || lang.hasPrefix("chs") || lang.hasPrefix("chi") { return 1 }
+                if ["zh", "chs", "cht", "chi", "中", "简", "繁"].contains(where: { lang.hasPrefix($0) }) { return 1 }
                 return 2
             }
             let a = priority($0), b = priority($1)
@@ -70,9 +121,63 @@ private enum SubtitleFiles {
         return ordered + prior.sorted { $0.id < $1.id }
     }
 
+    private static func store(_ data: Data, named source: URL, for key: String) throws -> File {
+        let directory = folder(key)
+        let manager = FileManager.default
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let ext = source.pathExtension
+        let stem = source.deletingPathExtension().lastPathComponent
+        var index = 1
+        while true {
+            let name = index == 1 ? source.lastPathComponent : "\(stem) \(index).\(ext)"
+            let destination = directory.appendingPathComponent(name)
+            if !manager.fileExists(atPath: destination.path) {
+                // Never replace a different import, even if another writer raced us.
+                try data.write(to: destination, options: .withoutOverwriting)
+                return File(url: destination, imported: true)
+            }
+            let info = try destination.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+            if info.isRegularFile == true, info.isSymbolicLink != true, info.fileSize == data.count,
+               try Data(contentsOf: destination) == data {
+                return File(url: destination, imported: true)
+            }
+            index += 1
+        }
+    }
+
+    private static func migrate(from oldKey: String, to key: String) throws {
+        let manager = FileManager.default
+        let defaults = UserDefaults.standard
+        let oldFolder = folder(oldKey)
+        let oldPreference = "subtitle.movie." + oldKey
+        let preference = "subtitle.movie." + key
+        var renamed: [String: String] = [:]
+        let hasFolder = manager.fileExists(atPath: oldFolder.path)
+        if hasFolder {
+            let contents = try manager.contentsOfDirectory(at: oldFolder, includingPropertiesForKeys: nil)
+            for source in contents.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let info = try source.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+                guard info.isRegularFile == true, info.isSymbolicLink != true,
+                      (info.fileSize ?? 0) <= 16 * 1024 * 1024, formats.contains(source.pathExtension.lowercased())
+                else { throw Failure.format }
+                let stored = try store(Data(contentsOf: source), named: source, for: key)
+                renamed[File(url: source, imported: true).id] = stored.id
+            }
+        }
+        if defaults.data(forKey: preference) == nil, let data = defaults.data(forKey: oldPreference) {
+            var value = try JSONDecoder().decode(SubtitlePreference.self, from: data)
+            value.primary = renamed[value.primary] ?? value.primary
+            value.secondary = value.secondary.map { renamed[$0] ?? $0 }
+            defaults.set(try JSONEncoder().encode(value), forKey: preference)
+        }
+        // Retire the path-only data only after the new copies and preference are in place.
+        if hasFolder { try manager.removeItem(at: oldFolder) }
+        defaults.removeObject(forKey: oldPreference)
+    }
+
     // The picker grants temporary access. Keep only a validated subtitle copy in
     // Application Support, never in Documents or in the mounted source folder.
-    static func read(_ url: URL, importingFor key: String? = nil) async throws -> SubtitleScript {
+    static func read(_ url: URL, importingFor key: String? = nil) async throws -> (SubtitleScript, File) {
         let ext = url.pathExtension.lowercased()
         guard formats.contains(ext) else { throw Failure.format }
         let scoped = key != nil && url.startAccessingSecurityScopedResource()
@@ -93,12 +198,8 @@ private enum SubtitleFiles {
         try Task.checkCancellation()
         let script = try SubtitleScript.parse(data: data, extension: ext)
         try Task.checkCancellation()
-        if let key {
-            let destination = folder(key)
-            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
-            try data.write(to: destination.appendingPathComponent(url.lastPathComponent), options: .atomic)
-        }
-        return script
+        if let key { return (script, try store(data, named: url, for: key)) }
+        return (script, File(url: url, imported: false))
     }
 
     enum Failure: LocalizedError {
@@ -128,10 +229,8 @@ final class SubtitleController: NSObject, ObservableObject {
             native = nil
             let name = file.base
             let variant = file.imported ? name : String(name.dropFirst(movie.name.count + 1))
-            let languages = ["zh":"中文", "zh-cn":"简体中文", "zh-hans":"简体中文", "chs":"简体中文",
-                             "zh-tw":"繁體中文", "zh-hant":"繁體中文", "cht":"繁體中文", "ja":"日本語",
-                             "jp":"日本語", "jpn":"日本語", "en":"English", "eng":"English", "ko":"한국어"]
-            title = languages[variant.lowercased()] ?? (variant.isEmpty ? "同名字幕" : variant)
+            let tag = variant.lowercased().replacingOccurrences(of: "_", with: "-")
+            title = SubtitleFiles.languages[tag] ?? (variant.isEmpty ? "同名字幕" : variant)
             detail = (file.imported ? "导入" : "外挂") + " · " + file.url.pathExtension.uppercased()
         }
         fileprivate init(index: Int, option: AVMediaSelectionOption) {
@@ -175,7 +274,7 @@ final class SubtitleController: NSObject, ObservableObject {
         detach()
         self.item = item
         self.movie = movie
-        key = SHA256.hash(data: Data(movie.id.utf8)).map { String(format: "%02x", $0) }.joined()
+        key = SubtitleFiles.key(for: movie)
         let key = self.key
         loading = true
         delay = 0
@@ -228,14 +327,12 @@ final class SubtitleController: NSObject, ObservableObject {
     func importFile(_ file: URL) {
         guard let movie else { return }
         let key = self.key
-        let destination = SubtitleFiles.folder(key).appendingPathComponent(file.lastPathComponent)
-        let imported = SubtitleFiles.File(url: destination, imported: true)
         task?.cancel()
         loading = true
         errorText = nil
         task = Task { [weak self] in
             do {
-                let script = try await SubtitleFiles.read(file, importingFor: key)
+                let (script, imported) = try await SubtitleFiles.read(file, importingFor: key)
                 guard !Task.isCancelled, let self, self.key == key else { return }
                 self.tracks.removeAll { $0.id == imported.id }
                 self.tracks.append(Track(imported, movie: movie))
@@ -270,7 +367,7 @@ final class SubtitleController: NSObject, ObservableObject {
             for track in missing {
                 guard let url = track.url else { continue }
                 do {
-                    let script = try await SubtitleFiles.read(url)
+                    let (script, _) = try await SubtitleFiles.read(url)
                     guard let self, !Task.isCancelled else { return }
                     self.scripts[track.id] = script
                 } catch {
@@ -340,7 +437,7 @@ extension SubtitleController: AVPlayerItemLegibleOutputPushDelegate {
 #if DEBUG && targetEnvironment(simulator)
 @MainActor
 func checkSubtitles(_ controller: SubtitleController, item: AVPlayerItem, movie: Movie) async throws {
-    enum Failure: Error { case timeout, match, content, persisted, disabled, imported }
+    enum Failure: Error { case timeout, match, content, persisted, disabled, imported, collision, identity, migration }
     func settle() async throws {
         for _ in 0..<250 {
             if !controller.loading { return }
@@ -352,24 +449,43 @@ func checkSubtitles(_ controller: SubtitleController, item: AVPlayerItem, movie:
     let stem = movie.url.deletingPathExtension()
     let chinese = stem.appendingPathExtension("zh.srt")
     let japanese = stem.appendingPathExtension("ja.vtt")
-    let other = stem.appendingPathExtension("sample.srt")
-    let key = SHA256.hash(data: Data(movie.id.utf8)).map { String(format: "%02x", $0) }.joined()
+    let english = stem.appendingPathExtension("en-US.srt")
+    let sequel = stem.appendingPathExtension("2.zh.srt")
+    let sibling = stem.appendingPathExtension("en.mp4")
+    let siblingCaption = stem.appendingPathExtension("en.zh.srt")
+    let manager = FileManager.default
+    let temporary = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let first = temporary.appendingPathComponent("字幕.srt")
+    let second = temporary.appendingPathComponent("B/字幕.srt")
+    let key = SubtitleFiles.key(for: movie)
+    let legacyID = UUID().uuidString
+    let legacyKey = SubtitleFiles.digest(legacyID)
+    let verified = Movie(id: legacyID, url: movie.url, size: movie.size, modified: movie.modified,
+                         rootID: movie.rootID, parentID: movie.parentID, migratableSubtitleIDs: [legacyID])
+    let verifiedKey = SubtitleFiles.key(for: verified)
     let initial = controller.style
     defer {
         controller.detach()
         controller.style = initial
-        UserDefaults.standard.removeObject(forKey: "subtitle.movie." + key)
-        for url in [chinese, japanese, other, SubtitleFiles.folder(key)] {
-            try? FileManager.default.removeItem(at: url)
+        for value in [key, legacyKey, verifiedKey] {
+            UserDefaults.standard.removeObject(forKey: "subtitle.movie." + value)
+            try? manager.removeItem(at: SubtitleFiles.folder(value))
+        }
+        for url in [chinese, japanese, english, sequel, sibling, siblingCaption, temporary] {
+            try? manager.removeItem(at: url)
         }
     }
     try "1\n00:00:01,000 --> 00:00:03,000\n你好".write(to: chinese, atomically: true, encoding: .utf8)
     try "WEBVTT\n\n00:01.000 --> 00:03.000\nこんにちは".write(to: japanese, atomically: true, encoding: .utf8)
+    try manager.copyItem(at: movie.url, to: sibling)
+    for file in [english, sequel, siblingCaption] { try manager.copyItem(at: chinese, to: file) }
     controller.attach(to: item, movie: movie)
     try await settle()
-    guard let second = controller.tracks.first(where: { $0.url?.lastPathComponent == japanese.lastPathComponent }),
+    let names = Set(controller.tracks.compactMap { $0.url?.lastPathComponent })
+    guard names == Set([chinese, japanese, english].map(\.lastPathComponent)),
+          let japaneseTrack = controller.tracks.first(where: { $0.url?.lastPathComponent == japanese.lastPathComponent }),
           controller.display(at: 1.1)?.text == "你好", controller.snapshot(at: 1.1) == nil else { throw Failure.match }
-    controller.select(controller.primary, second: second.id)
+    controller.select(controller.primary, second: japaneseTrack.id)
     try await settle()
     controller.style.includeInPNG = true
     controller.delay = 0.5
@@ -378,18 +494,51 @@ func checkSubtitles(_ controller: SubtitleController, item: AVPlayerItem, movie:
     }
     controller.attach(to: item, movie: movie)
     try await settle()
-    guard controller.secondary == second.id, controller.delay == 0.5,
+    guard controller.secondary == japaneseTrack.id, controller.delay == 0.5,
           controller.display(at: 2)?.text == "你好\nこんにちは" else { throw Failure.persisted }
     controller.select("")
     controller.attach(to: item, movie: movie)
     try await settle()
     guard !controller.isEnabled else { throw Failure.disabled }
-    try "1\n00:00:00,000 --> 00:00:04,000\nImported".write(to: other, atomically: true, encoding: .utf8)
-    controller.importFile(other)
+    try manager.createDirectory(at: second.deletingLastPathComponent(), withIntermediateDirectories: true)
+    for (url, line) in [(first, "A"), (second, "B")] {
+        try "1\n00:00:00,000 --> 00:00:04,000\n\(line)".write(to: url, atomically: true, encoding: .utf8)
+    }
+    for url in [first, second, second] {
+        controller.importFile(url)
+        try await settle()
+    }
+    let imports = controller.tracks.filter { $0.id.hasPrefix("import/") }
+    guard imports.count == 2, imports.map(\.title).sorted() == ["字幕", "字幕 2"],
+          controller.primary == "import/字幕 2.srt", controller.snapshot(at: 2)?.text == "B" else { throw Failure.collision }
+    controller.select(controller.primary, second: "import/字幕.srt")
     try await settle()
-    try FileManager.default.removeItem(at: other)
-    controller.attach(to: item, movie: movie)
+    try manager.removeItem(at: temporary)
+    let alias = Movie(id: "other/" + movie.id, url: movie.url, size: movie.size, modified: movie.modified,
+                      rootID: "other", parentID: "other", storageID: movie.storageID)
+    controller.attach(to: item, movie: alias)
     try await settle()
-    guard controller.snapshot(at: 2)?.text == "Imported" else { throw Failure.imported }
+    guard controller.snapshot(at: 2)?.text == "B\nA", controller.delay == 0.5 else { throw Failure.imported }
+
+    // A previous release identified imports by path alone. Until the library
+    // validates the old history, neither these copies nor the old delay can apply.
+    try manager.createDirectory(at: SubtitleFiles.folder(legacyKey), withIntermediateDirectories: true)
+    try manager.copyItem(at: chinese, to: SubtitleFiles.folder(legacyKey).appendingPathComponent("旧.srt"))
+    let old = SubtitlePreference(primary: "import/旧.srt", secondary: nil, delay: -0.7)
+    UserDefaults.standard.set(try JSONEncoder().encode(old), forKey: "subtitle.movie." + legacyKey)
+    for (size, date) in [(movie.size + 1, movie.modified), (movie.size, movie.modified.addingTimeInterval(1))] {
+        let replacement = Movie(id: legacyID, url: movie.url, size: size, modified: date,
+                                rootID: movie.rootID, parentID: movie.parentID, storageID: movie.storageID)
+        controller.attach(to: item, movie: replacement)
+        try await settle()
+        guard controller.delay == 0, !controller.tracks.contains(where: { $0.id.hasPrefix("import/") })
+        else { throw Failure.identity }
+    }
+    controller.attach(to: item, movie: verified)
+    try await settle()
+    guard controller.primary == old.primary, controller.delay == old.delay,
+          controller.display(at: 1.1)?.text == "你好",
+          UserDefaults.standard.data(forKey: "subtitle.movie." + legacyKey) == nil,
+          !manager.fileExists(atPath: SubtitleFiles.folder(legacyKey).path) else { throw Failure.migration }
 }
 #endif

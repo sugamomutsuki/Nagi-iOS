@@ -31,9 +31,24 @@ final class PlaybackSession: ObservableObject, Identifiable {
     private var seekWorker: Task<Void, Never>?
     private var pendingSeek: (seconds: Double, exact: Bool)?
     private var savedAt = -1.0
+    private var canRecordPosition = false
     private var sessionActive = false
-    private var userResumed = false
+    private var inBackground = false
+    private var resumeOutputs: Set<String>?
     private var messageTimer: Task<Void, Never>?
+
+    #if DEBUG && targetEnvironment(simulator)
+    var simulatedOutputIDs: Set<String>?
+    #endif
+
+    private var outputIDs: Set<String> {
+        #if DEBUG && targetEnvironment(simulator)
+        if let simulatedOutputIDs { return simulatedOutputIDs }
+        #endif
+        return Set(AVAudioSession.sharedInstance().currentRoute.outputs.map {
+            $0.portType.rawValue + ":" + $0.uid
+        })
+    }
 
     init(_ movie: Movie, queue: [Movie], library: VideoLibrary) {
         self.movie = movie
@@ -73,22 +88,22 @@ final class PlaybackSession: ObservableObject, Identifiable {
         observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: audio, queue: .main) { [weak self] note in
             let value = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
             if value == AVAudioSession.InterruptionType.began.rawValue {
-                Task { @MainActor in self?.pause() }
+                MainActor.assumeIsolated { self?.pause() }
             }
         })
         observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: audio, queue: .main) { [weak self] note in
             let value = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
             if value == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
-                Task { @MainActor in self?.pause() }
+                MainActor.assumeIsolated { self?.pause() }
             }
         })
         progressToken = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 15), queue: .main) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
-        open(movie, mayResume: true)
+        open(movie)
     }
 
-    private func open(_ next: Movie, mayResume: Bool) {
+    private func open(_ next: Movie) {
         loader?.cancel()
         statusToken = nil
         seekWorker?.cancel()
@@ -103,6 +118,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
         position = 0
         duration = 0
         savedAt = -1
+        canRecordPosition = false
         finished = false
         ready = false
         holding = false
@@ -123,10 +139,10 @@ final class PlaybackSession: ObservableObject, Identifiable {
             guard !Task.isCancelled else { return }
             let item = AVPlayerItem(asset: asset)
             self.duration = metadata.duration
-            let resume = mayResume && UserDefaults.standard.bool(forKey: NagiKeys.resume) ? self.library.resumeTime(for: next) : 0
+            let resume = UserDefaults.standard.bool(forKey: NagiKeys.resume) ? self.library.resumeTime(for: next) : 0
             self.statusToken = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
                 Task { @MainActor in
-                    guard let self, self.player.currentItem === item else { return }
+                    guard let self, self.player.currentItem === item, self.errorText == nil else { return }
                     if item.status == .failed {
                         self.fail(item.error?.localizedDescription ?? "无法解码这部影片。")
                     } else if item.status == .readyToPlay && !self.ready {
@@ -134,55 +150,76 @@ final class PlaybackSession: ObservableObject, Identifiable {
                         if resume > 0 && resume < self.duration {
                             self.seek(resume, exact: true)
                         } else {
-                            self.persist()
                             self.applyRate()
                         }
                     }
                 }
             }
             self.player.replaceCurrentItem(with: item)
-            self.subtitles.attach(to: item, movie: next)
+            self.subtitles.attach(to: item, movie: self.library.subtitleSource(for: next))
         }
     }
 
     private func fail(_ text: String) {
+        ready = false
         seekWorker?.cancel()
         seekWorker = nil
         pendingSeek = nil
         scrubbing = false
         pause()
         errorText = text
-        ready = false
     }
 
     private func tick() {
         guard ready, !scrubbing, seekWorker == nil, !finished else { return }
         let now = player.currentTime().seconds
         guard now.isFinite else { return }
+        // Item readiness and automatic seeks alone must not overwrite an old bookmark.
+        if playing && now > position && player.timeControlStatus == .playing { canRecordPosition = true }
         position = min(duration, max(0, now))
-        if abs(savedAt - position) >= 3 { persist() }
+        if savedAt < 0 || abs(savedAt - position) >= 3 { persist() }
     }
 
     private func applyRate() {
-        guard sessionActive, ready, !scrubbing, seekWorker == nil, playing else { return }
-        try? AVAudioSession.sharedInstance().setActive(true)
+        guard sessionActive, !inBackground, ready, !scrubbing, seekWorker == nil, playing else { return }
+        let expected = resumeOutputs
+        do {
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch {
+            if expected != nil { pause(); return }
+        }
+        // A pending load/seek or activating the audio session can change the route
+        // after foreground(). Verify again immediately before automatic playback.
+        guard playing else { return }
+        if let expected {
+            guard expected == outputIDs else { pause(); return }
+            resumeOutputs = nil
+        }
         player.playImmediately(atRate: Float(speed))
         UIApplication.shared.isIdleTimerDisabled = true
     }
 
     func pause() {
+        resumeOutputs = nil
+        suspendPlayback()
+    }
+
+    private func suspendPlayback() {
         playing = false
         holding = false
         player.pause()
         UIApplication.shared.isIdleTimerDisabled = false
+        // Closing or leaving the app may precede the seek completion callback.
+        if ready && !scrubbing && position >= duration { finished = true }
         persist()
     }
 
     func toggle() {
-        guard ready else { return }
+        guard ready, !inBackground else { return }
         if playing { pause(); return }
         playing = true
         if finished || position >= duration {
+            canRecordPosition = false
             seek(0, exact: true)
         } else {
             applyRate()
@@ -211,17 +248,22 @@ final class PlaybackSession: ObservableObject, Identifiable {
     }
 
     func skip(_ seconds: Double) {
-        guard ready else { return }
-        seek(position + seconds, exact: true)
+        guard ready, !scrubbing, seconds.isFinite else { return }
+        let target = min(duration, max(0, position + seconds))
+        guard target != position else { return }
+        canRecordPosition = true
+        seek(target, exact: true)
     }
 
     func scrub(to fraction: Double, ended: Bool) {
         guard ready, fraction.isFinite else { return }
+        if finished && fraction >= 1 && !scrubbing { return }
         if !scrubbing {
             player.pause()
             holding = false
         }
         scrubbing = !ended
+        if ended { canRecordPosition = true }
         seek(fraction * duration, exact: ended)
     }
 
@@ -235,19 +277,31 @@ final class PlaybackSession: ObservableObject, Identifiable {
         guard seekWorker == nil else { return }
         player.pause()
         seekWorker = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled, item === self.player.currentItem else { return }
             while let job = self.pendingSeek {
                 self.pendingSeek = nil
                 let tolerance = job.exact ? CMTime.zero : CMTime(seconds: 0.12, preferredTimescale: 600)
                 let target = CMTime(seconds: job.seconds, preferredTimescale: 60_000)
-                await self.player.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance)
+                let completed = await self.player.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance)
                 guard !Task.isCancelled, item === self.player.currentItem else { return }
+                if !completed && self.pendingSeek == nil {
+                    self.seekWorker = nil
+                    if job.exact {
+                        let now = self.player.currentTime().seconds
+                        if now.isFinite { self.position = min(self.duration, max(0, now)) }
+                        self.canRecordPosition = false
+                        self.pause()
+                        self.toast("未能跳转到指定进度，请重试。")
+                    }
+                    return
+                }
             }
             self.seekWorker = nil
             if !self.scrubbing {
                 if self.position >= self.duration && self.playing {
                     self.didReachEnd()
                 } else {
+                    self.finished = self.position >= self.duration
                     self.persist()
                     self.applyRate()
                 }
@@ -265,16 +319,17 @@ final class PlaybackSession: ObservableObject, Identifiable {
         case .stop: break
         case .repeatOne:
             playing = true
+            canRecordPosition = false
             seek(0, exact: true)
         case .next:
             if let i = queue.firstIndex(where: { $0.id == movie.id }), i + 1 < queue.count {
-                open(queue[i + 1], mayResume: false)
+                open(queue[i + 1])
             }
         }
     }
 
     func persist() {
-        guard ready, !scrubbing else { return }
+        guard ready, !scrubbing, finished || canRecordPosition else { return }
         savedAt = position
         library.record(movie, position: position, duration: duration, finished: finished)
     }
@@ -284,22 +339,27 @@ final class PlaybackSession: ObservableObject, Identifiable {
     }
 
     func background() {
-        userResumed = playing
+        guard sessionActive, !inBackground else { return }
+        inBackground = true
+        resumeOutputs = playing && !finished ? outputIDs : nil
         finishScrubIfNeeded()
-        pause()
+        suspendPlayback()
     }
 
     func foreground() {
-        if userResumed && !finished {
-            playing = true
-            applyRate()
-        }
-        userResumed = false
+        guard inBackground else { return }
+        inBackground = false
+        // Route notifications may be missed while the process is suspended.
+        guard sessionActive, !finished, errorText == nil, let expected = resumeOutputs,
+              !expected.isEmpty, expected == outputIDs else { resumeOutputs = nil; return }
+        playing = true
+        applyRate()
     }
 
     func stop() {
         guard sessionActive else { return }
         sessionActive = false
+        inBackground = false
         pause()
         ready = false
         loader?.cancel()

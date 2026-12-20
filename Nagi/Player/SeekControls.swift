@@ -142,8 +142,9 @@ struct TimelineBar: View {
     var body: some View {
         GeometryReader { box in
             let active = session.scrubbing
+            let clock = MovieClock(duration: session.duration, position: session.position)
             HStack(spacing: 10) {
-                Text(clock(session.position)).layoutPriority(1)
+                Text(clock.elapsed).layoutPriority(1)
                 Capsule().fill(.white.opacity(0.34))
                     .overlay(alignment: .leading) {
                         GeometryReader { track in
@@ -154,11 +155,11 @@ struct TimelineBar: View {
                     .frame(height: active ? 11 : 7)
                     .accessibilityElement()
                     .accessibilityLabel("播放进度")
-                    .accessibilityValue(clock(session.position))
+                    .accessibilityValue(clock.elapsed)
                     .accessibilityAdjustableAction { direction in
                         session.skip(direction == .increment ? 10 : -10)
                     }
-                Text(remaining ? "−" + clock(session.duration - session.position) : clock(session.duration))
+                Text(remaining ? "−" + clock.remaining : clock.total)
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
                     .onTapGesture {
@@ -205,8 +206,11 @@ struct TimelineBar: View {
         if origin == nil {
             guard !session.scrubbing, abs(drag.translation.width) > abs(drag.translation.height) else { return }
             // Reserve the two time labels, while allowing the entire capsule to accept a pan.
-            origin = SeekOrigin(start: session.position, duration: session.duration,
-                                width: max(width * 0.5, width - (session.duration >= 3600 ? 160 : 136)), onTimeline: true)
+            let labels: CGFloat = MovieClock.durationSeconds(session.duration) >= 3600 ? 160 : 136
+            let initial = SeekOrigin(start: session.position, duration: session.duration,
+                                     width: max(width * 0.5, width - labels), onTimeline: true)
+            guard initial.target(drag.translation.width) != initial.start else { return }
+            origin = initial
             haptics.begin()
         }
         guard let initial = origin else { return }
@@ -215,11 +219,5 @@ struct TimelineBar: View {
         haptics.update(target, from: initial, ended: ended)
         if ended { origin = nil }
         session.scrub(to: target / initial.duration, ended: ended)
-    }
-
-    private func clock(_ time: Double) -> String {
-        let value = Int(max(0, time.isFinite ? time : 0))
-        let tail = String(format: "%02d:%02d", (value / 60) % 60, value % 60)
-        return session.duration < 3600 ? tail : "\(value / 3600):" + tail
     }
 }

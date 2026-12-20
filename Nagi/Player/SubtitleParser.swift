@@ -157,13 +157,40 @@ private struct SubtitleReader {
             guard fields.count > textColumn,
                   let start = Self.seconds(String(fields[startColumn])),
                   let end = Self.seconds(String(fields[endColumn])), end > start else { return }
-            let text = Self.clean(String(fields[textColumn]))
+            let text = Self.clean(Self.withoutDrawings(fields[textColumn]))
                 .replacingOccurrences(of: #"\N"#, with: "\n")
                 .replacingOccurrences(of: #"\n"#, with: "\n")
                 .replacingOccurrences(of: #"\h"#, with: "\u{00a0}")
-            if !text.isEmpty { cues.append(SubtitleCue(start: start, end: end, text: text)) }
+            if text.contains(where: { !$0.isWhitespace }) {
+                cues.append(SubtitleCue(start: start, end: end, text: text))
+            }
         default: break
         }
+    }
+
+    // Drawing mode spans override blocks but never carries into another dialogue.
+    // Read the switches before clean() strips the formatting and leaves raw coordinates.
+    private static func withoutDrawings(_ source: Substring) -> String {
+        guard source.contains(#"\p"#) || source.contains(#"\P"#) else { return String(source) }
+        var tail = source
+        var drawing = false
+        var text = ""
+        while let open = tail.firstIndex(of: "{"), let close = tail[open...].firstIndex(of: "}") {
+            if !drawing { text.append(contentsOf: tail[..<open]) }
+            let block = tail[tail.index(after: open)..<close]
+            for tag in block.split(separator: "\\", omittingEmptySubsequences: false).dropFirst() {
+                // Only a numeric \p is a drawing switch. \pos and \pbo do not change it.
+                if tag.first == "r" {
+                    drawing = false
+                } else if tag.first == "p" || tag.first == "P",
+                          let scale = Int(tag.dropFirst().trimmingCharacters(in: .whitespaces)) {
+                    drawing = scale > 0
+                }
+            }
+            tail = tail[tail.index(after: close)...]
+        }
+        if !drawing { text.append(contentsOf: tail) }
+        return text
     }
 
     private static let tags = try? NSRegularExpression(pattern: #"\{\\[^{}]*\}|</?[a-zA-Z0-9][^<>]*>"#)
@@ -199,10 +226,16 @@ func checkSubtitleParser() throws {
     [Events]
     Format: Layer, Start, End, Text
     Dialogue: 0,0:00:00.10,0:00:02.00,{\an8}早安\NGood morning, Nagi
+    Dialogue: 0,0:00:00.10,0:00:04.00,{\an7\p1}m 0 0 l 10 20{\pbo3\pos(10,20)} l 30 40
+    Dialogue: 0,0:00:04.00,0:00:05.00,{\pos(20,30)\pbo5}第 2 集{\p2\bord0}m 0 1{\c&HFFF&} l 1 2{\p0}\NEpisode 2
+    Dialogue: 0,0:00:05.00,0:00:06.00,{\p1}m 1 2{\rDefault}再见{\p1}m 3 4{\p0}！
     """#
     for ext in ["ass", "ssa"] {
         let parsed = try SubtitleScript.parse(data: Data(ass.utf8), extension: ext)
-        guard parsed.text(at: 0.1) == "早安\nGood morning, Nagi" else { throw SubtitleReadError.invalid }
+        guard parsed.text(at: 0.1) == "早安\nGood morning, Nagi", parsed.text(at: 3) == nil,
+              parsed.text(at: 4) == "第 2 集\nEpisode 2", parsed.text(at: 5) == "再见！" else {
+            throw SubtitleReadError.invalid
+        }
     }
     let bad = Data("00:90:00,000 --> 00:00:01,000\nBad".utf8)
     guard (try? SubtitleScript.parse(data: bad, extension: "srt")) == nil else { throw SubtitleReadError.invalid }

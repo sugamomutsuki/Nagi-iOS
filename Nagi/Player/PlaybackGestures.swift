@@ -227,7 +227,7 @@ struct SeekFeedback: View {
     private func center(age: TimeInterval) -> some View {
         let appear = min(1, age / 0.16)
         let exit = min(1, max(0, (age - 0.38) / 0.22))
-        let scale = 1 - 0.15 * (1 - appear) * (1 - appear) + 0.06 * exit
+        let scale = 1 - 0.10 * (1 - appear) * (1 - appear) + 0.05 * exit
         return PlayerControlIcon.playPause(showPlay: playing)
             .foregroundStyle(.white)
             .glassEffect(.regular, in: .circle)

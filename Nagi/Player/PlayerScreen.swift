@@ -231,7 +231,9 @@ struct PlayerScreen: View {
         guard session.ready, session.duration > 0, !session.holding else { return }
         if swipe == nil {
             guard !ended, !session.scrubbing else { return }
-            swipe = SeekOrigin(start: session.position, duration: session.duration, width: width, onTimeline: false)
+            let initial = SeekOrigin(start: session.position, duration: session.duration, width: width, onTimeline: false)
+            guard initial.target(dx) != initial.start else { return }
+            swipe = initial
             jump = nil
             haptics.begin()
         }
@@ -266,9 +268,19 @@ struct PlayerScreen: View {
     private func transport(size: CGSize) -> some View {
         let wide = size.width > size.height
         let spacing = wide ? min(105, max(24, size.width * 0.153 - 78)) : max(10, min(32, (size.width - 252) / 4))
+        let showingFeedback = jump?.direction == 0
         return HStack(spacing: spacing) {
             roundButton(.init(symbol: "gobackward.10", diameter: 64, fontSize: 30), "后退 10 秒") { session.skip(-10) }
             roundButton(.playPause(showPlay: !session.playing), session.playing ? "暂停" : "播放") { session.toggle() }
+                // Preserve the HStack geometry while the two side buttons fade.
+                // Block the parent's fade for this icon so opposite glyphs never overlap.
+                .opacity(showingFeedback ? 0 : 1)
+                .transaction { transaction in
+                    if showingFeedback {
+                        transaction.animation = nil
+                        transaction.disablesAnimations = true
+                    }
+                }
             roundButton(.init(symbol: "goforward.10", diameter: 64, fontSize: 30), "前进 10 秒") { session.skip(10) }
         }
     }

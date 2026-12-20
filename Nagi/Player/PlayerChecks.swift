@@ -67,8 +67,9 @@ private func checkFolders(_ library: VideoLibrary, video: URL) async throws -> [
 
     // Exercise a separate bookmark without requesting access to a real user's files.
     let linked = URL.applicationSupportDirectory.appendingPathComponent("Linked", isDirectory: true)
-    let original = linked.appendingPathComponent("Forest.mp4")
-    try files.createDirectory(at: linked, withIntermediateDirectories: true)
+    let nested = linked.appendingPathComponent("Season", isDirectory: true)
+    let original = nested.appendingPathComponent("Forest.mp4")
+    try files.createDirectory(at: nested, withIntermediateDirectories: true)
     try files.copyItem(at: first, to: original)
     try checkPicker(linked)
     library.mount([linked])
@@ -100,16 +101,96 @@ private func checkFolders(_ library: VideoLibrary, video: URL) async throws -> [
             throw CheckError("Duplicate local folder accepted for \(url.lastPathComponent)")
         }
     }
+    guard let parentMovie = library.find("Forest").first else { throw CheckError("Missing nested movie") }
+    library.record(parentMovie, position: 2, duration: 8, finished: false)
+    library.mount([nested])
+    await library.waitForRefresh()
+    guard let child = library.roots.first(where: { $0.name == "Season" }),
+          let childMovie = child.videos.first, parentMovie.id != childMovie.id,
+          parentMovie.storageID == childMovie.storageID, library.find("Forest").count == 1,
+          library.resumeTime(for: childMovie) == 2, library.recent.count == 1 else {
+        throw CheckError("Overlapping mounts duplicated results or lost history")
+    }
+    library.record(childMovie, position: 4, duration: 8, finished: false)
+    guard library.resumeTime(for: parentMovie) == 4 else { throw CheckError("Parent progress not shared") }
     library.remove(mounted.id)
     await library.waitForRefresh()
-    guard library.find("Forest").isEmpty, library.find("Beach").count == 2,
+    guard library.find("Forest").count == 1, library.resumeTime(for: childMovie) == 4,
+          library.recent.count == 1 else { throw CheckError("Unmount lost shared playback record") }
+    library.remove(child.id)
+    await library.waitForRefresh()
+    guard library.find("Forest").isEmpty, library.recent.isEmpty, library.find("Beach").count == 2,
           files.fileExists(atPath: original.path) else {
         throw CheckError("Unmount changed the local library or removed the original file")
     }
     return films
 }
 
+@MainActor
+private func checkLoadWithoutResume(_ movie: Movie, library: VideoLibrary) async throws {
+    let prefs = UserDefaults.standard
+    let old = prefs.bool(forKey: NagiKeys.resume)
+    prefs.set(false, forKey: NagiKeys.resume)
+    let probe = PlaybackSession(movie, queue: [movie], library: library)
+    defer {
+        probe.stop()
+        prefs.set(old, forKey: NagiKeys.resume)
+    }
+    probe.start()
+    probe.pause()
+    try await waitFor("Opening with resume disabled failed") { probe.ready }
+    guard probe.position == 0, !probe.playing, library.resumeTime(for: movie) == 1.25 else {
+        throw CheckError("Loading without playback destroyed previous progress")
+    }
+}
+
+@MainActor
+private func checkAudioResume(_ player: PlaybackSession) throws {
+    player.simulatedOutputIDs = ["headphones"]
+    defer { player.simulatedOutputIDs = nil }
+    player.background()
+    player.foreground()
+    guard !player.playing else { throw CheckError("Paused movie resumed after foreground") }
+    player.toggle()
+    player.background()
+    player.foreground()
+    guard player.playing else { throw CheckError("Matching output did not resume") }
+    player.background()
+    player.simulatedOutputIDs = ["speaker"]
+    player.foreground()
+    guard !player.playing else { throw CheckError("Resumed through speaker after route change") }
+
+    // Even if the original headphones have reconnected, the prior disconnection
+    // or interruption must invalidate automatic resume.
+    player.simulatedOutputIDs = ["headphones"]
+    let audio = AVAudioSession.sharedInstance()
+    player.toggle()
+    player.background()
+    NotificationCenter.default.post(name: AVAudioSession.routeChangeNotification, object: audio,
+        userInfo: [AVAudioSessionRouteChangeReasonKey: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue])
+    player.foreground()
+    guard !player.playing else { throw CheckError("Resumed after disconnection") }
+    player.toggle()
+    player.background()
+    NotificationCenter.default.post(name: AVAudioSession.interruptionNotification, object: audio,
+        userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue])
+    player.foreground()
+    guard !player.playing else { throw CheckError("Resumed after interruption") }
+}
+
+@MainActor
 private func checkFeedback() throws {
+    let hour = MovieClock(duration: 3599.8, position: 3599.7)
+    let tail = MovieClock(duration: 148.2, position: 148.1)
+    guard hour.total == "1:00:00", hour.elapsed == "0:59:59", hour.remaining == "0:00:01",
+          tail.total == "02:28", tail.remaining == "00:01",
+          MovieClock(duration: 148.2, position: 148.2).remaining == "00:00",
+          MovieClock(duration: .infinity).seconds == 0 else { throw CheckError("Time formatting failed") }
+    for play in [true, false] {
+        let icon = PlayerControlIcon.playPause(showPlay: play)
+        guard icon.diameter == 92, icon.fontSize == 41, icon.symbol == (play ? "play.fill" : "pause.fill")
+        else { throw CheckError("Mismatched playback symbol") }
+    }
     let first = PlaybackFeedback(direction: 1, distance: 10, now: 1)
     let second = PlaybackFeedback(direction: 1, distance: 10, after: first, now: 1.16)
     let third = PlaybackFeedback(direction: 1, distance: 10, after: second, now: 1.34)
@@ -264,6 +345,7 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         try await capture(.library, name: "library-return")
         try checkNavigation("library-return")
         library.record(one, position: 1.25, duration: 8, finished: false)
+        try await checkLoadWithoutResume(one, library: library)
         let player = PlaybackSession(one, queue: films, library: library)
         present(player)
         try await waitFor("Autoplay or resume failed") { player.ready && player.player.currentTime().seconds > 1.1 }
@@ -298,6 +380,7 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         ProbeScreen.requests.send(.close)
         try await checkSnapshotFeedback(player)
         guard abs(VideoLibrary().resumeTime(for: one) - 4) < 0.1 else { throw CheckError("History persistence failed") }
+        try checkAudioResume(player)
         guard !player.hold(true), !player.holding else { throw CheckError("Hold while paused") }
         player.toggle()
         guard player.hold(true), !player.hold(true), player.speed == 2, player.holding else {
@@ -313,14 +396,24 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         prefs.set(EndMode.repeatOne.rawValue, forKey: NagiKeys.mode)
         player.scrub(to: 0.93, ended: true)
         try await waitFor("Loop failed") { player.position < 2 && player.playing && player.movie.id == one.id }
+        library.record(films[1], position: 2.0, duration: 8, finished: false)
         prefs.set(EndMode.next.rawValue, forKey: NagiKeys.mode)
         player.scrub(to: 0.94, ended: true)
         try await waitFor("Advance failed") { player.movie.id == films[1].id && player.ready }
+        guard player.position >= 2, library.resumeTime(for: films[1]) >= 2 else {
+            throw CheckError("Advancing to a movie overwrote its progress")
+        }
+        try await waitFor("Next item did not resume") { player.player.currentTime().seconds >= 2 }
         prefs.set(EndMode.stop.rawValue, forKey: NagiKeys.mode)
         player.scrub(to: 0.94, ended: true)
         try await waitFor("Pause at end failed") { player.finished && !player.playing }
         guard library.recent.count == 2, library.resumeTime(for: one) == 0 else { throw CheckError("Completion history failed") }
-        signal("probe","PASS • native scene rotation=\(nativeRotation), isolated search, feedback gating, selection, subtitle detents, shutter and save failure, relative seek, seek bursts and reversal, temporary rate transitions, subtitle parsing, matching, bilingual display, offset, memory, manual import, original and subtitled PNG, home contents, media metadata, UIKit picker configuration and callbacks, Documents discovery and refresh, local identity, duplicate prevention, bookmark restore, unmount, search, history, playback, orientation, seek preview, speed, loop, next, stop")
+        player.skip(10)
+        player.scrub(to: 1, ended: true)
+        guard player.finished, library.entry(films[1])?.finished == true else {
+            throw CheckError("A redundant seek cleared the completed state")
+        }
+        signal("probe","PASS • shared clock and symbols, audio route changes, interruptions, nested mounts, autoplay resume, end clamp, native scene rotation=\(nativeRotation), isolated search, feedback gating, selection, subtitle detents, shutter and save failure, relative seek, seek bursts and reversal, temporary rate transitions, subtitle parsing, matching, bilingual display, offset, memory, manual import, original and subtitled PNG, home contents, media metadata, UIKit picker configuration and callbacks, Documents discovery and refresh, local identity, duplicate prevention, bookmark restore, unmount, search, history, playback, orientation, seek preview, speed, loop, next, stop")
     } catch {
         signal("probe","FAIL • " + error.localizedDescription + " " + String(describing: error))
     }
