@@ -16,14 +16,58 @@ struct SeekOrigin {
 
 @MainActor
 final class PlaybackHaptics {
-    private let impact = UIImpactFeedbackGenerator(style: .light)
-    private let edge = UIImpactFeedbackGenerator(style: .medium)
-    private let tick = UISelectionFeedbackGenerator()
+    private lazy var impact = UIImpactFeedbackGenerator(style: .light)
+    private lazy var edge = UIImpactFeedbackGenerator(style: .medium)
+    private lazy var tick = UISelectionFeedbackGenerator()
+    private lazy var notification = UINotificationFeedbackGenerator()
     private var lastTick: TimeInterval = 0
     private var lastBucket = 0
     private var atEdge = false
 
     private var enabled: Bool { UserDefaults.standard.bool(forKey: NagiKeys.haptics) }
+
+    enum Signal: Equatable {
+        case selection, landmark, success, shutter, failure
+        case temporaryRate(entering: Bool)
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    var observeSignal: ((Signal) -> Void)?
+    #endif
+
+    private func send(_ signal: Signal) {
+        guard enabled else { return }
+        #if DEBUG && targetEnvironment(simulator)
+        if let observeSignal { observeSignal(signal); return }
+        #endif
+        switch signal {
+        case .selection: tick.selectionChanged()
+        case .landmark: edge.impactOccurred(intensity: 0.72)
+        case .success: notification.notificationOccurred(.success)
+        case .shutter: edge.impactOccurred()
+        case .failure: notification.notificationOccurred(.error)
+        case .temporaryRate(let entering):
+            // Retain two textures and match both to the original entry intensity.
+            let generator = entering ? edge : impact
+            generator.impactOccurred(intensity: 0.76)
+        }
+    }
+
+    func selection() { send(.selection) }
+    func landmark() { send(.landmark) }
+    func success() { send(.success) }
+    func shutter() { send(.shutter) }
+    func failure() { send(.failure) }
+
+    // Only user writes should tick. Observing shared settings would also fire
+    // when the same preference is updated from another screen.
+    func choice<Value: Equatable>(_ binding: Binding<Value>) -> Binding<Value> {
+        Binding(get: { binding.wrappedValue }, set: { value in
+            guard value != binding.wrappedValue else { return }
+            binding.wrappedValue = value
+            self.selection()
+        })
+    }
 
     func playbackToggle() {
         guard enabled else { return }
@@ -31,12 +75,7 @@ final class PlaybackHaptics {
     }
 
     func temporaryRate(entering: Bool) {
-        guard enabled else { return }
-        if entering {
-            edge.impactOccurred(intensity: 0.76)
-        } else {
-            impact.impactOccurred(intensity: 0.55)
-        }
+        send(.temporaryRate(entering: entering))
     }
 
     func skip(toEdge: Bool) {
@@ -122,7 +161,11 @@ struct TimelineBar: View {
                 Text(remaining ? "−" + clock(session.duration - session.position) : clock(session.duration))
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
-                    .onTapGesture { remaining.toggle() }
+                    .onTapGesture {
+                        guard !dragging, origin == nil, !session.scrubbing else { return }
+                        remaining.toggle()
+                        haptics.selection()
+                    }
                     .accessibilityAddTraits(.isButton)
                     .accessibilityHint("切换剩余时间和总时长")
                     .layoutPriority(1)

@@ -317,18 +317,24 @@ final class PlaybackSession: ObservableObject, Identifiable {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
-    func snapshot() {
+    func snapshot(haptics: PlaybackHaptics,
+                  save: @escaping @MainActor (URL, CMTime, SubtitleSnapshot?) async throws -> Void = FrameExporter.savePNG) {
         guard ready, !saving else { return }
         let url = movie.url
         let time = player.currentTime()
         let caption = subtitles.snapshot(at: time.seconds)
         saving = true
+        haptics.shutter()
         Task {
             defer { saving = false }
             do {
-                try await FrameExporter.savePNG(url: url, time: time, caption: caption)
+                try await save(url, time, caption)
                 toast("PNG 已保存到相册")
-            } catch { toast(error.localizedDescription) }
+            } catch {
+                guard sessionActive else { return }
+                haptics.failure()
+                toast(error.localizedDescription)
+            }
         }
     }
 

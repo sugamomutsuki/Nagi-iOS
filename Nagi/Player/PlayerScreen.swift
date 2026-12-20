@@ -246,7 +246,10 @@ struct PlayerScreen: View {
         HStack {
             roundButton("xmark", "关闭播放器", diameter: 44, font: 19) { dismiss() }
             Spacer()
-            Button { session.snapshot(); showControls() } label: {
+            Button {
+                session.snapshot(haptics: haptics)
+                showControls()
+            } label: {
                 Group {
                     if session.saving { ProgressView() } else { Image(systemName: "camera") }
                 }
@@ -338,7 +341,7 @@ struct PlayerScreen: View {
                 ScrollView {
                     Group {
                         switch page {
-                        case .captions: SubtitlePanel(controller: subtitles, close: closeMenu)
+                        case .captions: SubtitlePanel(controller: subtitles, haptics: haptics, close: closeMenu)
                         case .speed: speedPanel
                         case .options: optionsPanel
                         case .info: EmptyView()
@@ -389,7 +392,10 @@ struct PlayerScreen: View {
                     GridRow {
                         ForEach(group, id: \.self) { speed in
                             Button {
-                                session.setRate(speed)
+                                if session.rate != speed {
+                                    session.setRate(speed)
+                                    haptics.selection()
+                                }
                                 closeMenu()
                             } label: {
                                 Text(rateText(speed)).font(.subheadline.weight(.medium))
@@ -414,7 +420,7 @@ struct PlayerScreen: View {
                 .padding(.vertical, 8)
             ForEach(EndMode.allCases, id: \.self) { choice in
                 Button {
-                    mode = choice
+                    haptics.choice($mode).wrappedValue = choice
                     closeMenu()
                 } label: {
                     HStack {

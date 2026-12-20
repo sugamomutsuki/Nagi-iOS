@@ -7,7 +7,7 @@ import UIKit
 
 // Only the disposable simulator uses these events to capture the real views.
 enum ProbeScreen {
-    case details(Movie?), settings, search, library, captions, speed, options, close
+    case details(Movie?), recent, settings, search, cancelSearch, library, captions, subtitleSettings, speed, options, close
     @MainActor static let requests = PassthroughSubject<ProbeScreen, Never>()
 }
 
@@ -126,6 +126,74 @@ private func checkFeedback() throws {
 }
 
 @MainActor
+private func checkTactileFeedback() throws {
+    let prefs = UserDefaults.standard
+    let wasEnabled = prefs.bool(forKey: NagiKeys.haptics)
+    defer { prefs.set(wasEnabled, forKey: NagiKeys.haptics) }
+    let haptics = PlaybackHaptics()
+    var events: [PlaybackHaptics.Signal] = []
+    haptics.observeSignal = { events.append($0) }
+    var mode = EndMode.stop
+    let binding = haptics.choice(Binding(get: { mode }, set: { mode = $0 }))
+    prefs.set(true, forKey: NagiKeys.haptics)
+    binding.wrappedValue = .stop
+    binding.wrappedValue = .next
+    binding.wrappedValue = .next
+    haptics.temporaryRate(entering: true)
+    haptics.temporaryRate(entering: false)
+    haptics.landmark()
+    haptics.success()
+    guard mode == .next, events == [.selection, .temporaryRate(entering: true),
+        .temporaryRate(entering: false), .landmark, .success], checkSubtitleHaptics() else {
+        throw CheckError("Selection, hold or subtitle feedback failed")
+    }
+    events.removeAll()
+    prefs.set(false, forKey: NagiKeys.haptics)
+    binding.wrappedValue = .repeatOne
+    haptics.temporaryRate(entering: true)
+    haptics.temporaryRate(entering: false)
+    haptics.landmark()
+    haptics.success()
+    haptics.shutter()
+    haptics.failure()
+    guard events.isEmpty, mode == .repeatOne else { throw CheckError("Disabled feedback or mode change failed") }
+}
+
+@MainActor
+private func checkSnapshotFeedback(_ player: PlaybackSession) async throws {
+    // Exercise both outcomes and a rapid second tap without writing to Photos.
+    let haptics = PlaybackHaptics()
+    var events: [PlaybackHaptics.Signal] = []
+    haptics.observeSignal = { events.append($0) }
+    player.snapshot(haptics: haptics) { _, _, _ in }
+    player.snapshot(haptics: haptics) { _, _, _ in throw CheckError("Duplicate shutter") }
+    try await waitFor("Mock screenshot failed") { !player.saving }
+    guard events == [.shutter] else { throw CheckError("Expected a single shutter") }
+    player.snapshot(haptics: haptics) { _, _, _ in throw CheckError("Simulated save error") }
+    try await waitFor("Mock failure failed") { !player.saving }
+    guard events == [.shutter, .shutter, .failure] else { throw CheckError("Save failure feedback missing") }
+    player.message = nil
+}
+
+@MainActor
+private func checkNavigation(_ name: String) throws {
+    guard let window = UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first else {
+        throw CheckError("Missing window for " + name)
+    }
+    // A collapsed search field can be absent from a screenshot but still installed
+    // on the navigation item and revealed by a pull-down.
+    func inspect(_ view: UIView) throws {
+        guard !view.isHidden, view.alpha > 0.01 else { return }
+        if let bar = view as? UINavigationBar, bar.convert(bar.bounds, to: window).intersects(window.bounds),
+           bar.topItem?.searchController != nil {
+            throw CheckError("Unexpected navigation search controller on " + name)
+        }
+        for subview in view.subviews { try inspect(subview) }
+    }
+    try inspect(window)
+}
+
+@MainActor
 func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async {
     let folder = URL.documentsDirectory
     func signal(_ name: String, _ value: String) {
@@ -144,6 +212,7 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
     }
     do {
         try checkFeedback()
+        try checkTactileFeedback()
         let video = try await SimulatorProbe.run()
         let films = try await checkFolders(library, video: video)
         let one = films[0]
@@ -155,6 +224,7 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
             throw CheckError("Relative seek mapping or boundary clamp failed")
         }
         try await capture(name: "library")
+        try checkNavigation("library")
         try await checkSubtitles(SubtitleController(), item: AVPlayerItem(url: one.url), movie: one)
         let time = CMTime(value: 2, timescale: 1)
         let caption = SubtitleSnapshot(text: "你好\nこんにちは", style: SubtitleStyle())
@@ -165,10 +235,17 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         try await Task.sleep(for: .seconds(1))
         try await capture(.details(one), name: "information")
         ProbeScreen.requests.send(.details(nil))
+        try await capture(.recent, name: "recent")
+        try checkNavigation("recent")
         try await capture(.settings, name: "settings")
+        try checkNavigation("settings")
         try await capture(.search, name: "search")
-        ProbeScreen.requests.send(.library)
-        try await Task.sleep(for: .milliseconds(700))
+        try await capture(.cancelSearch, name: "after-search")
+        try checkNavigation("after-search")
+        try await capture(.recent, name: "recent-return")
+        try checkNavigation("recent-return")
+        try await capture(.library, name: "library-return")
+        try checkNavigation("library-return")
         library.record(one, position: 1.25, duration: 8, finished: false)
         let player = PlaybackSession(one, queue: films, library: library)
         present(player)
@@ -198,9 +275,11 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         let nativeRotation = beganWide && wentTall && windowIsWide()
         try await capture(name: "player")
         try await capture(.captions, name: "captions")
+        try await capture(.subtitleSettings, name: "subtitle-settings")
         try await capture(.speed, name: "speed")
         try await capture(.options, name: "options")
         ProbeScreen.requests.send(.close)
+        try await checkSnapshotFeedback(player)
         guard abs(VideoLibrary().resumeTime(for: one) - 4) < 0.1 else { throw CheckError("History persistence failed") }
         guard !player.hold(true), !player.holding else { throw CheckError("Hold while paused") }
         player.toggle()
@@ -224,7 +303,7 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         player.scrub(to: 0.94, ended: true)
         try await waitFor("Pause at end failed") { player.finished && !player.playing }
         guard library.recent.count == 2, library.resumeTime(for: one) == 0 else { throw CheckError("Completion history failed") }
-        signal("probe","PASS • native scene rotation=\(nativeRotation), relative seek, seek bursts and reversal, temporary rate transitions, subtitle parsing, matching, bilingual display, offset, memory, manual import, original and subtitled PNG, home contents, media metadata, UIKit picker configuration and callbacks, Documents discovery and refresh, local identity, duplicate prevention, bookmark restore, unmount, search, history, playback, orientation, seek preview, speed, loop, next, stop")
+        signal("probe","PASS • native scene rotation=\(nativeRotation), isolated search, feedback gating, selection, subtitle detents, shutter and save failure, relative seek, seek bursts and reversal, temporary rate transitions, subtitle parsing, matching, bilingual display, offset, memory, manual import, original and subtitled PNG, home contents, media metadata, UIKit picker configuration and callbacks, Documents discovery and refresh, local identity, duplicate prevention, bookmark restore, unmount, search, history, playback, orientation, seek preview, speed, loop, next, stop")
     } catch {
         signal("probe","FAIL • " + error.localizedDescription + " " + String(describing: error))
     }

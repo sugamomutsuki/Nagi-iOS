@@ -99,8 +99,64 @@ struct SubtitleOverlay: View {
     }
 }
 
+/// Use whole percentages for detents so floating-point drift can't hide a default or endpoint.
+private struct SubtitleTicks {
+    enum Pulse { case selection, landmark }
+    private var lastPulse = -TimeInterval.infinity
+    private var lastLandmark = -TimeInterval.infinity
+
+    mutating func move(from old: Int, to value: Int, range: ClosedRange<Int>, normal: Int,
+                       interval: Int, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Pulse? {
+        guard old != value else { return nil }
+        if value == normal || value == range.lowerBound || value == range.upperBound {
+            // An ordinary tick just before the default mustn't suppress the stronger cue.
+            guard now - lastLandmark >= 0.075 else { return nil }
+            lastLandmark = now
+            lastPulse = now
+            return .landmark
+        }
+        guard (old - normal) / interval != (value - normal) / interval,
+              now - lastPulse >= 0.075 else { return nil }
+        lastPulse = now
+        return .selection
+    }
+}
+
+private struct SubtitleSlider: View {
+    @Binding var value: Double
+    let range: ClosedRange<Int>
+    let step: Int
+    let interval: Int
+    let normal: Int
+    let haptics: PlaybackHaptics
+    @State private var ticks = SubtitleTicks()
+
+    private var percent: Binding<Double> {
+        Binding(get: { (value * 100).rounded() }, set: { raw in
+            let old = Int((value * 100).rounded())
+            let next = min(range.upperBound, max(range.lowerBound, Int(raw.rounded())))
+            guard old != next else { return }
+            value = Double(next) / 100
+            switch ticks.move(from: old, to: next, range: range, normal: normal, interval: interval) {
+            case .selection: haptics.selection()
+            case .landmark: haptics.landmark()
+            case nil: break
+            }
+        })
+    }
+
+    var body: some View {
+        Slider(value: percent, in: Double(range.lowerBound)...Double(range.upperBound), step: Double(step))
+    }
+}
+
+private func delayTenths(_ seconds: Double) -> Int {
+    Int((min(5, max(-5, seconds)) * 10).rounded())
+}
+
 struct SubtitlePanel: View {
     @ObservedObject var controller: SubtitleController
+    let haptics: PlaybackHaptics
     let close: () -> Void
     @State private var page: Page = .tracks
     @Environment(\.accessibilityReduceMotion) private var reduced
@@ -145,6 +201,11 @@ struct SubtitlePanel: View {
         }
         .font(.subheadline)
         .padding(.horizontal, 16).padding(.vertical, 8)
+        #if DEBUG && targetEnvironment(simulator)
+        .onReceive(ProbeScreen.requests) { request in
+            if case .subtitleSettings = request { navigate(.style) }
+        }
+        #endif
         .fileImporter(isPresented: $controller.isPickingFile, allowedContentTypes: [.data]) { result in
             do { controller.importFile(try result.get()) }
             catch { controller.errorText = error.localizedDescription }
@@ -206,11 +267,23 @@ struct SubtitlePanel: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
+    // Only control writes produce feedback. Loading a movie or resetting all controls
+    // at once bypasses these bindings, even when the saved values change.
+    private var delay: Binding<Int> {
+        Binding(get: { delayTenths(controller.delay) }, set: { raw in
+            let next = min(50, max(-50, raw))
+            guard next != delayTenths(controller.delay) else { return }
+            controller.delay = Double(next) / 10
+            if next == 0 { haptics.landmark() } else { haptics.selection() }
+        })
+    }
+
     private var settings: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("大小")
-                Slider(value: $controller.style.size, in: 0.7...1.6, step: 0.05)
+                SubtitleSlider(value: $controller.style.size, range: 70...160, step: 5, interval: 5,
+                               normal: 100, haptics: haptics)
                 Text("\(Int((controller.style.size * 100).rounded()))%").monospacedDigit()
             }
             .panelControl()
@@ -218,7 +291,11 @@ struct SubtitlePanel: View {
                 Text("颜色")
                 Spacer()
                 ForEach(SubtitleStyle.Ink.allCases, id: \.self) { ink in
-                    Button { controller.style.ink = ink } label: {
+                    Button {
+                        guard controller.style.ink != ink else { return }
+                        controller.style.ink = ink
+                        haptics.selection()
+                    } label: {
                         Circle().fill(Color(uiColor: ink.uiColor)).frame(width: 24, height: 24)
                             .overlay {
                                 if controller.style.ink == ink {
@@ -230,20 +307,23 @@ struct SubtitlePanel: View {
                     .buttonStyle(GlassPress())
                     .panelControl()
                     .accessibilityLabel(ink.rawValue)
+                    .accessibilityAddTraits(controller.style.ink == ink ? .isSelected : [])
                 }
             }
             Toggle("黑色描边", isOn: $controller.style.outline)
                 .panelControl()
             HStack {
                 Text("上下位置")
-                Slider(value: $controller.style.lift, in: 0.02...0.65, step: 0.01)
+                SubtitleSlider(value: $controller.style.lift, range: 2...65, step: 1, interval: 3,
+                               normal: 6, haptics: haptics)
             }
             .panelControl()
             Divider()
-            Stepper(value: $controller.delay, in: -5...5, step: 0.1) {
+            Stepper(value: delay, in: -50...50) {
                 Text(String(format: "延迟 %+.1f 秒", abs(controller.delay) < 0.05 ? 0 : controller.delay))
                     .monospacedDigit()
             }
+            .accessibilityValue(String(format: "%+.1f 秒", Double(delay.wrappedValue) / 10))
             .panelControl()
             Text("负值提前显示，正值推迟显示。").font(.caption).foregroundStyle(.secondary)
             Toggle("截图包含字幕", isOn: $controller.style.includeInPNG)
@@ -251,6 +331,7 @@ struct SubtitlePanel: View {
             Button {
                 controller.style = SubtitleStyle()
                 controller.delay = 0
+                haptics.success()
             } label: {
                 Text("恢复默认设置").frame(minHeight: 44).contentShape(Rectangle())
             }
@@ -259,3 +340,24 @@ struct SubtitlePanel: View {
         .padding(.top, 10)
     }
 }
+
+#if DEBUG && targetEnvironment(simulator)
+@MainActor
+func checkSubtitleHaptics() -> Bool {
+    var size = SubtitleTicks()
+    var lift = SubtitleTicks()
+    func font(_ from: Int, _ to: Int, _ time: TimeInterval) -> SubtitleTicks.Pulse? {
+        size.move(from: from, to: to, range: 70...160, normal: 100, interval: 5, now: time)
+    }
+    func position(_ from: Int, _ to: Int, _ time: TimeInterval) -> SubtitleTicks.Pulse? {
+        lift.move(from: from, to: to, range: 2...65, normal: 6, interval: 3, now: time)
+    }
+    return font(100, 105, 1) == .selection && font(105, 110, 1.02) == nil
+        && font(110, 100, 1.04) == .landmark && font(100, 100, 1.2) == nil
+        && font(100, 70, 1.5) == .landmark && font(70, 160, 2) == .landmark
+        && position(6, 7, 1) == nil && position(7, 9, 1.1) == .selection
+        && position(9, 6, 1.12) == .landmark && position(6, 2, 1.5) == .landmark
+        && position(2, 65, 2) == .landmark && position(65, 65, 3) == nil
+        && delayTenths(0.3 - 0.2 - 0.1) == 0 && delayTenths(-5.1) == -50 && delayTenths(5.1) == 50
+}
+#endif
