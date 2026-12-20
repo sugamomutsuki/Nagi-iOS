@@ -178,6 +178,24 @@ struct PlaybackFeedback {
     }
 }
 
+/// The controls show the next action. Double-tap feedback shows the action just taken.
+struct PlayerControlIcon: View {
+    let symbol: String
+    let diameter: CGFloat
+    let fontSize: CGFloat
+    var weight: Font.Weight = .medium
+
+    static func playPause(showPlay: Bool) -> Self {
+        Self(symbol: showPlay ? "play.fill" : "pause.fill", diameter: 92, fontSize: 41, weight: .bold)
+    }
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: fontSize, weight: weight))
+            .frame(width: diameter, height: diameter)
+    }
+}
+
 struct SeekFeedback: View {
     let event: PlaybackFeedback
     let playing: Bool
@@ -210,11 +228,8 @@ struct SeekFeedback: View {
         let appear = min(1, age / 0.16)
         let exit = min(1, max(0, (age - 0.38) / 0.22))
         let scale = 1 - 0.15 * (1 - appear) * (1 - appear) + 0.06 * exit
-        return Image(systemName: playing ? "play.fill" : "pause.fill")
-            .font(.system(size: 32, weight: .bold))
+        return PlayerControlIcon.playPause(showPlay: playing)
             .foregroundStyle(.white)
-            .offset(x: playing ? 1.5 : 0)
-            .frame(width: 76, height: 76)
             .glassEffect(.regular, in: .circle)
             .scaleEffect(reduceMotion ? 1 : CGFloat(scale))
             .opacity(min(1, age / 0.09) * (1 - exit))

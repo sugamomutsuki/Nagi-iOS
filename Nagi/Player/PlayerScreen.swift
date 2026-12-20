@@ -244,7 +244,7 @@ struct PlayerScreen: View {
 
     private var topRow: some View {
         HStack {
-            roundButton("xmark", "关闭播放器", diameter: 44, font: 19) { dismiss() }
+            roundButton(.init(symbol: "xmark", diameter: 44, fontSize: 19), "关闭播放器") { dismiss() }
             Spacer()
             Button {
                 session.snapshot(haptics: haptics)
@@ -267,22 +267,18 @@ struct PlayerScreen: View {
         let wide = size.width > size.height
         let spacing = wide ? min(105, max(24, size.width * 0.153 - 78)) : max(10, min(32, (size.width - 252) / 4))
         return HStack(spacing: spacing) {
-            roundButton("gobackward.10", "后退 10 秒", diameter: 64, font: 30) { session.skip(-10) }
-            roundButton(session.playing ? "pause.fill" : "play.fill",
-                        session.playing ? "暂停" : "播放", diameter: 92, font: 41) { session.toggle() }
-            roundButton("goforward.10", "前进 10 秒", diameter: 64, font: 30) { session.skip(10) }
+            roundButton(.init(symbol: "gobackward.10", diameter: 64, fontSize: 30), "后退 10 秒") { session.skip(-10) }
+            roundButton(.playPause(showPlay: !session.playing), session.playing ? "暂停" : "播放") { session.toggle() }
+            roundButton(.init(symbol: "goforward.10", diameter: 64, fontSize: 30), "前进 10 秒") { session.skip(10) }
         }
     }
 
-    private func roundButton(_ symbol: String, _ label: String, diameter: CGFloat,
-                             font: CGFloat, action: @escaping () -> Void) -> some View {
+    private func roundButton(_ icon: PlayerControlIcon, _ label: String, action: @escaping () -> Void) -> some View {
         Button {
             action()
             showControls()
         } label: {
-            Image(systemName: symbol)
-                .font(.system(size: font, weight: diameter == 92 ? .bold : .medium))
-                .frame(width: diameter, height: diameter)
+            icon
                 .contentShape(Circle())
                 .glassEffect(.regular.interactive(), in: .circle)
         }
