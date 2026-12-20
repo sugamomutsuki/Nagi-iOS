@@ -16,7 +16,7 @@ enum NagiKeys {
 }
 
 enum ControlHideDelay: Int, CaseIterable {
-    case three = 3, five = 5, ten = 10, never = 0
+    case two = 2, three = 3, five = 5, ten = 10, never = 0
     static let defaultValue: ControlHideDelay = .five
 
     var title: String { self == .never ? "永不自动隐藏" : "\(rawValue) 秒" }
