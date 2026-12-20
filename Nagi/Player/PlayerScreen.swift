@@ -15,10 +15,11 @@ struct PlayerScreen: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @AppStorage(NagiKeys.ambient) private var ambient = true
     @AppStorage(NagiKeys.mode) private var mode: EndMode = .stop
+    @AppStorage(NagiKeys.controlHideDelay) private var controlHideDelay: ControlHideDelay = .defaultValue
     @State private var controls = true
     @State private var popup: OverlayPage?
     @State private var measuredHeight: CGFloat?
-    @State private var hideTask: Task<Void, Never>?
+    @State private var interaction = 0
     @State private var haptics = PlaybackHaptics()
     @State private var swipe: SeekOrigin?
     @State private var jump: PlaybackFeedback?
@@ -32,6 +33,19 @@ struct PlayerScreen: View {
     private var chrome: Bool {
         presented && !closing && controls && popup == nil && !session.holding && !session.scrubbing && jump == nil
     }
+    // Playback ticks must not restart the timer. A change in eligibility,
+    // the selected delay or a fresh control interaction cancels the old task.
+    private struct HideRequest: Equatable {
+        let duration: Duration
+        let interaction: Int
+    }
+
+    private var hideRequest: HideRequest? {
+        guard chrome, phase == .active, session.playing, session.ready, !voiceOver,
+              let duration = controlHideDelay.duration else { return nil }
+        return HideRequest(duration: duration, interaction: interaction)
+    }
+
     private var motion: Animation {
         reduced ? .linear(duration: 0.12) : .easeInOut(duration: 0.22)
     }
@@ -55,8 +69,13 @@ struct PlayerScreen: View {
                 showControls()
             }
         }
+        .task(id: hideRequest) { [request = hideRequest] in
+            guard let request else { return }
+            do { try await Task.sleep(for: request.duration) } catch { return }
+            guard !Task.isCancelled, request == hideRequest else { return }
+            controls = false
+        }
         .onDisappear {
-            hideTask?.cancel()
             if !subtitles.isPickingFile { session.stop() }
         }
         #if DEBUG && targetEnvironment(simulator)
@@ -67,6 +86,8 @@ struct PlayerScreen: View {
             case .options: openMenu(.options)
             case .close: closeMenu()
             case .exitPlayer: dismiss()
+            case .readControls(let reply): reply(controls)
+            case .tapMovie: tapMovie()
             default: break
             }
         }
@@ -85,7 +106,6 @@ struct PlayerScreen: View {
         }
         .onChange(of: session.playing) { _, now in
             if !now && jump == nil { controls = true }
-            scheduleHide()
         }
         .onChange(of: session.ready) { _, ready in
             swipe = nil
@@ -95,10 +115,7 @@ struct PlayerScreen: View {
         }
         .onChange(of: session.scrubbing) { _, active in
             if !active { swipe = nil }
-            scheduleHide()
         }
-        .onChange(of: session.holding) { _, _ in scheduleHide() }
-        .onChange(of: popup) { _, _ in scheduleHide() }
         .onChange(of: voiceOver) { _, enabled in if enabled { showControls() } }
         .accessibilityAction(.escape) {
             if popup != nil { closeMenu() } else { dismiss() }
@@ -108,7 +125,6 @@ struct PlayerScreen: View {
     private func dismiss() {
         guard !closing else { return }
         closing = true
-        hideTask?.cancel()
         session.pause() // Keep the last decoded frame attached until the return completes.
     }
 
@@ -135,12 +151,7 @@ struct PlayerScreen: View {
             Color.black.opacity(dimming)
                 .animation(motion, value: dimming)
                 .allowsHitTesting(false)
-            PlaybackGestures(singleTap: {
-                guard session.errorText == nil else { return }
-                jump = nil
-                controls.toggle()
-                scheduleHide()
-            }, doubleTap: doubleTap, drag: { dx, done in
+            PlaybackGestures(singleTap: tapMovie, doubleTap: doubleTap, drag: { dx, done in
                 pan(dx, width: size.width, ended: done)
             }, hold: changeHold)
             .allowsHitTesting(popup == nil)
@@ -165,7 +176,7 @@ struct PlayerScreen: View {
                 if session.ready {
                     actionRow.revealed(chrome, reduce: reduced)
                         .padding(.bottom, wide ? 12 : 13)
-                    TimelineBar(session: session, haptics: haptics)
+                    TimelineBar(session: session, haptics: haptics, onInteraction: showControls)
                         .revealed(showBar, reduce: reduced)
                         .allowsHitTesting(swipe == nil)
                 }
@@ -198,7 +209,6 @@ struct PlayerScreen: View {
                 do { try await Task.sleep(for: .seconds(jump.lifetime)) } catch { return }
                 guard self.jump?.latest.id == jump.latest.id else { return }
                 self.jump = nil
-                scheduleHide()
             }
     }
 
@@ -244,8 +254,7 @@ struct PlayerScreen: View {
             jump = PlaybackFeedback(direction: direction, distance: moved, after: jump)
             haptics.skip(toEdge: session.position <= 0 || session.position >= session.duration)
         }
-        hideTask?.cancel()
-        controls = false
+        if controlHideDelay != .never { controls = false }
         return true
     }
 
@@ -489,19 +498,15 @@ struct PlayerScreen: View {
         showControls()
     }
 
-    private func showControls() {
-        controls = true
-        scheduleHide()
+    private func tapMovie() {
+        guard session.errorText == nil else { return }
+        jump = nil
+        controls.toggle()
     }
 
-    private func scheduleHide() {
-        hideTask?.cancel()
-        guard presented, !closing, controls, session.playing, !session.scrubbing, !session.holding, jump == nil,
-              popup == nil, !voiceOver, session.ready else { return }
-        hideTask = Task { @MainActor in
-            do { try await Task.sleep(for: .seconds(3.2)) } catch { return }
-            controls = false
-        }
+    private func showControls() {
+        controls = true
+        interaction &+= 1
     }
 }
 

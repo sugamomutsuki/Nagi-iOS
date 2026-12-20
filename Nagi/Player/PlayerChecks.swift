@@ -9,6 +9,7 @@ import UIKit
 enum ProbeScreen {
     case details(Movie?), recent, settings, search, cancelSearch, library, captions, subtitleSettings, speed, options, close
     case searchText(String), focusSearch(Bool), openHomeMovie(String), exitPlayer
+    case tapMovie, readControls((Bool) -> Void)
     @MainActor static let requests = PassthroughSubject<ProbeScreen, Never>()
 }
 
@@ -217,28 +218,104 @@ private func checkTactileFeedback() throws {
     haptics.observeSignal = { events.append($0) }
     var mode = EndMode.stop
     let binding = haptics.choice(Binding(get: { mode }, set: { mode = $0 }))
+    var delay = ControlHideDelay.defaultValue
+    let delayBinding = haptics.choice(Binding(get: { delay }, set: { delay = $0 }))
     prefs.set(true, forKey: NagiKeys.haptics)
     binding.wrappedValue = .stop
     binding.wrappedValue = .next
     binding.wrappedValue = .next
+    delayBinding.wrappedValue = .never
+    delayBinding.wrappedValue = .never
     haptics.temporaryRate(entering: true)
     haptics.temporaryRate(entering: false)
     haptics.landmark()
     haptics.success()
-    guard mode == .next, events == [.selection, .temporaryRate(entering: true),
+    guard mode == .next, delay == .never, events == [.selection, .selection, .temporaryRate(entering: true),
         .temporaryRate(entering: false), .landmark, .success], checkSubtitleHaptics() else {
         throw CheckError("Selection, hold or subtitle feedback failed")
     }
     events.removeAll()
     prefs.set(false, forKey: NagiKeys.haptics)
     binding.wrappedValue = .repeatOne
+    delayBinding.wrappedValue = .three
     haptics.temporaryRate(entering: true)
     haptics.temporaryRate(entering: false)
     haptics.landmark()
     haptics.success()
     haptics.shutter()
     haptics.failure()
-    guard events.isEmpty, mode == .repeatOne else { throw CheckError("Disabled feedback or mode change failed") }
+    guard events.isEmpty, mode == .repeatOne, delay == .three else { throw CheckError("Disabled feedback or choice failed") }
+}
+
+@MainActor
+private func checkControlHiding(_ player: PlaybackSession) async throws {
+    let prefs = UserDefaults.standard
+    let key = NagiKeys.controlHideDelay
+    guard prefs.integer(forKey: key) == 5, ControlHideDelay.defaultValue == .five,
+          ControlHideDelay.allCases.map(\.rawValue) == [3, 5, 10, 0],
+          ControlHideDelay.never.rawValue == 0, ControlHideDelay.never.duration == nil,
+          ControlHideDelay.allCases.filter({ $0 != .never }).allSatisfy({ $0.duration == .seconds($0.rawValue) }) else {
+        throw CheckError("Wrong controls timeout options or default")
+    }
+    @MainActor func expectControls(_ expected: Bool, _ message: String) async throws {
+        var result: Bool?
+        try await waitFor(message) {
+            ProbeScreen.requests.send(.readControls { result = $0 })
+            return result == expected
+        }
+    }
+
+    // Rewind between timing checks on the eight-second fixture. Allow for
+    // scheduling delays while distinguishing the three and five second timers.
+    let oldRate = player.rate
+    defer {
+        player.pause()
+        player.setRate(oldRate)
+        prefs.removeObject(forKey: key)
+    }
+    player.skip(-10)
+    player.setRate(0.5)
+    try await waitFor("Could not rewind for timeout check") { player.player.currentTime().seconds < 1 }
+    try await expectControls(true, "Missing paused controls")
+    let defaultStart = ContinuousClock.now
+    player.toggle()
+    try await expectControls(false, "Default timeout did not hide the controls")
+    let initialDelay = ContinuousClock.now - defaultStart
+    guard player.playing, initialDelay >= .milliseconds(4900), initialDelay < .seconds(8) else {
+        throw CheckError("Unexpected default controls timeout: \(initialDelay)")
+    }
+    player.pause()
+    player.skip(-10)
+    prefs.set(ControlHideDelay.three.rawValue, forKey: key)
+    try await waitFor("Could not rewind after default timeout") { player.player.currentTime().seconds < 1 }
+    try await expectControls(true, "Pause did not reveal controls")
+    player.toggle()
+    try await Task.sleep(for: .milliseconds(300))
+    player.pause()
+    try await Task.sleep(for: .milliseconds(3200))
+    try await expectControls(true, "Paused controls timed out")
+    player.toggle()
+    ProbeScreen.requests.send(.speed)
+    try await Task.sleep(for: .milliseconds(3200))
+    try await expectControls(true, "Controls timed out behind the speed menu")
+    let start = ContinuousClock.now
+    ProbeScreen.requests.send(.close)
+    try await expectControls(false, "Controls did not hide after menu dismissal")
+    let menuDelay = ContinuousClock.now - start
+    guard menuDelay >= .milliseconds(2900), menuDelay < .milliseconds(4900) else {
+        throw CheckError("Unexpected controls timeout after menu dismissal: \(menuDelay)")
+    }
+    ProbeScreen.requests.send(.tapMovie)
+    try await expectControls(true, "Tap did not show controls")
+    try await Task.sleep(for: .milliseconds(250))
+    prefs.set(ControlHideDelay.never.rawValue, forKey: key)
+    try await Task.sleep(for: .milliseconds(3450))
+    guard player.playing else { throw CheckError("Playback stopped during timeout check") }
+    try await expectControls(true, "Never did not cancel the active timeout")
+    ProbeScreen.requests.send(.tapMovie)
+    try await expectControls(false, "Manual hide failed with Never")
+    ProbeScreen.requests.send(.tapMovie)
+    try await expectControls(true, "Manual reveal failed with Never")
 }
 
 @MainActor
@@ -432,6 +509,7 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         ProbeScreen.requests.send(.close)
         try await checkSnapshotFeedback(player)
         guard abs(VideoLibrary().resumeTime(for: one) - 4) < 0.1 else { throw CheckError("History persistence failed") }
+        try await checkControlHiding(player)
         try checkAudioResume(player)
         guard !player.hold(true), !player.holding else { throw CheckError("Hold while paused") }
         player.toggle()
@@ -484,7 +562,7 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         try await capture(name: "home-return")
         try checkNavigation("home-return")
         try await checkClearFeedback(library, movie: home)
-        signal("probe","PASS • grid playback, portrait return after queue and grid, clear history persistence and haptic gating, shared clock and symbols, audio route changes, interruptions, nested mounts, autoplay resume, end clamp, native scene rotation=\(nativeRotation), isolated search, feedback gating, selection, subtitle detents, shutter and save failure, relative seek, seek bursts and reversal, temporary rate transitions, subtitle parsing, matching, bilingual display, offset, memory, manual import, original and subtitled PNG, home contents, media metadata, UIKit picker configuration and callbacks, Documents discovery and refresh, local identity, duplicate prevention, bookmark restore, unmount, search, history, playback, orientation, seek preview, speed, loop, next, stop")
+        signal("probe","PASS • controls auto-hide options, pause, menu, never, manual toggle, grid playback, portrait return after queue and grid, clear history persistence and haptic gating, shared clock and symbols, audio route changes, interruptions, nested mounts, autoplay resume, end clamp, native scene rotation=\(nativeRotation), isolated search, feedback gating, selection, subtitle detents, shutter and save failure, relative seek, seek bursts and reversal, temporary rate transitions, subtitle parsing, matching, bilingual display, offset, memory, manual import, original and subtitled PNG, home contents, media metadata, UIKit picker configuration and callbacks, Documents discovery and refresh, local identity, duplicate prevention, bookmark restore, unmount, search, history, playback, orientation, seek preview, speed, loop, next, stop")
     } catch {
         signal("probe","FAIL • " + error.localizedDescription + " " + String(describing: error))
     }

@@ -133,6 +133,7 @@ struct GlassPress: ButtonStyle {
 struct TimelineBar: View {
     @ObservedObject var session: PlaybackSession
     let haptics: PlaybackHaptics
+    let onInteraction: () -> Void
     @AppStorage(NagiKeys.remaining) private var remaining = true
     @Environment(\.accessibilityReduceMotion) private var reduced
     @GestureState private var dragging = false
@@ -158,6 +159,7 @@ struct TimelineBar: View {
                     .accessibilityValue(clock.elapsed)
                     .accessibilityAdjustableAction { direction in
                         session.skip(direction == .increment ? 10 : -10)
+                        onInteraction()
                     }
                 Text(remaining ? "−" + clock.remaining : clock.total)
                     .frame(minWidth: 44, minHeight: 44)
@@ -165,6 +167,7 @@ struct TimelineBar: View {
                     .onTapGesture {
                         guard !dragging, origin == nil, !session.scrubbing else { return }
                         remaining.toggle()
+                        onInteraction()
                         haptics.selection()
                     }
                     .accessibilityAddTraits(.isButton)
