@@ -1,6 +1,37 @@
 import AVFoundation
 import Foundation
 
+/// One time base for the transport, library and metadata panel. Retain a
+/// nonzero countdown until the actual end, including a fractional last frame.
+struct MovieClock {
+    let seconds: Int
+    let elapsedSeconds: Int
+    let remainingSeconds: Int
+
+    static func durationSeconds(_ duration: Double) -> Int {
+        guard duration.isFinite, duration > 0, duration < Double(Int32.max) else { return 0 }
+        return max(1, Int(duration.rounded()))
+    }
+
+    init(duration: Double, position: Double = 0) {
+        let total = Self.durationSeconds(duration)
+        let current = position.isFinite ? max(0, position) : 0
+        let done = total == 0 || current >= duration
+        seconds = total
+        elapsedSeconds = done ? total : Int(current)
+        remainingSeconds = done ? 0 : max(1, total - elapsedSeconds)
+    }
+
+    var total: String { Self.format(seconds) }
+    var elapsed: String { Self.format(elapsedSeconds, hours: seconds >= 3600) }
+    var remaining: String { Self.format(remainingSeconds, hours: seconds >= 3600) }
+
+    static func format(_ value: Int, hours: Bool = false) -> String {
+        let tail = String(format: "%02d:%02d", value / 60 % 60, value % 60)
+        return hours || value >= 3600 ? "\(value / 3600):" + tail : tail
+    }
+}
+
 /// Retain value data only. The player can release its previous item between videos.
 struct MovieMetadata: Sendable {
     var width = 0
@@ -36,10 +67,8 @@ struct MovieMetadata: Sendable {
     }
 
     private var timeDisplay: String {
-        guard duration > 0, duration.isFinite, duration < Double(Int.max) else { return "—" }
-        let total = Int(duration.rounded())
-        let mmss = String(format: "%02d:%02d", total / 60 % 60, total % 60)
-        return total < 3600 ? mmss : "\(total / 3600):" + mmss
+        let clock = MovieClock(duration: duration)
+        return clock.seconds > 0 ? clock.total : "—"
     }
 
     static func load(url: URL) async -> MovieMetadata {
