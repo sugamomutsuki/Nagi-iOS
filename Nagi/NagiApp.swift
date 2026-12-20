@@ -8,10 +8,19 @@ enum NagiKeys {
     static let ambient = "player.ambient"
     static let resume = "player.resume"
     static let holdRate = "player.holdRate"
+    static let controlHideDelay = "player.controlHideDelay"
     static let mode = "player.mode"
     static let orientation = "player.orientation"
     static let haptics = "player.haptics"
     static let remaining = "player.remaining"
+}
+
+enum ControlHideDelay: Int, CaseIterable {
+    case three = 3, five = 5, ten = 10, never = 0
+    static let defaultValue: ControlHideDelay = .five
+
+    var title: String { self == .never ? "永不自动隐藏" : "\(rawValue) 秒" }
+    var duration: Duration? { self == .never ? nil : .seconds(rawValue) }
 }
 
 enum EndMode: String, CaseIterable {
@@ -47,7 +56,8 @@ struct NagiApp: App {
             NagiKeys.resume: true, NagiKeys.ambient: true, NagiKeys.holdRate: 2.0,
             NagiKeys.mode: EndMode.stop.rawValue, NagiKeys.orientation: "auto",
             NagiKeys.grid: true, NagiKeys.sort: "name", NagiKeys.ascending: true,
-            NagiKeys.haptics: true, NagiKeys.remaining: true
+            NagiKeys.haptics: true, NagiKeys.remaining: true,
+            NagiKeys.controlHideDelay: ControlHideDelay.defaultValue.rawValue
         ])
     }
 
@@ -111,6 +121,7 @@ struct SettingsView: View {
     @AppStorage(NagiKeys.resume) private var resume = true
     @AppStorage(NagiKeys.holdRate) private var holdRate = 2.0
     @AppStorage(NagiKeys.mode) private var mode: EndMode = .stop
+    @AppStorage(NagiKeys.controlHideDelay) private var controlHideDelay: ControlHideDelay = .defaultValue
     @AppStorage(NagiKeys.orientation) private var orientation = "auto"
 
     var body: some View {
@@ -130,6 +141,9 @@ struct SettingsView: View {
                     Text("横屏").tag("wide")
                     Text("竖屏").tag("tall")
                 } label: { Label("播放方向", systemImage: "rotate.right") }
+                Picker(selection: feedback.choice($controlHideDelay)) {
+                    ForEach(ControlHideDelay.allCases, id: \.self) { Text($0.title).tag($0) }
+                } label: { Label("控件自动隐藏", systemImage: "timer") }
             } header: { Text("播放") } footer: {
                 Text("左右滑动预览，双击两侧跳转 10 秒，双击中间播放或暂停。长按画面可临时切换倍速。")
             }
@@ -149,7 +163,6 @@ struct SettingsView: View {
                 }
             }
             Section {
-                LabeledContent("截图格式", value: "PNG · 原分辨率")
                 LabeledContent("Nagi", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
             } footer: {
                 Text("视频在原文件夹中播放。截图直接保存到相册，播放记录仅保存在本机。")
