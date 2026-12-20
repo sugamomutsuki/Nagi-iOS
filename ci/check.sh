@@ -80,7 +80,7 @@ xcrun simctl launch "$udid" "$bundle" -NagiProbe
 # The app holds each view until simctl finishes and we clear its marker.
 # The single deadline also bounds a stuck view or missing response.
 deadline=$((SECONDS+300))
-panels=(library information settings search player captions speed options)
+panels=(library information recent settings search after-search recent-return library-return player captions subtitle-settings speed options)
 while (( SECONDS < deadline )); do
   for panel in "${panels[@]}"; do
     marker="$documents/capture-$panel.txt"
