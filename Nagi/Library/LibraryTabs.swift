@@ -157,7 +157,7 @@ struct LibraryTabs: View {
             Button("取消挂载", role: .destructive) { library.remove(item.id) }
             Button("取消", role: .cancel) {}
         } message: { _ in
-            Text("只移除访问授权和该文件夹的播放记录，原文件会保留。")
+            Text("原文件会保留。仅清除其他挂载目录中无法访问的影片记录。")
         }
     }
 }
@@ -475,11 +475,8 @@ private struct VideoCell: View {
     private var secondary: String {
         if recent, let record = library.entry(movie) {
             if record.finished { return "已播完" }
-            let value = Int(min(Double(Int32.max), max(0, ceil(record.duration - record.position))))
-            let formatted = value >= 3600
-                ? String(format: "%d:%02d:%02d", value / 3600, value / 60 % 60, value % 60)
-                : String(format: "%d:%02d", value / 60, value % 60)
-            return "剩余 " + formatted
+            let clock = MovieClock(duration: record.duration, position: record.position)
+            return clock.remainingSeconds == 0 ? "已播完" : "剩余 " + clock.remaining
         }
         let size = ByteCountFormatter.string(fromByteCount: movie.size, countStyle: .file)
         if movie.modified == .distantPast { return size }

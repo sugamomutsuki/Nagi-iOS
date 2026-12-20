@@ -8,7 +8,7 @@ struct VideoPoster: View {
     @State private var poster: PosterFrame?
 
     private var identity: String {
-        "\(movie.id)|\(movie.size)|\(movie.modified.timeIntervalSinceReferenceDate)"
+        "\(movie.storageID)|\(movie.size)|\(movie.modified.timeIntervalSinceReferenceDate)"
     }
 
     var body: some View {
@@ -59,13 +59,7 @@ private final class PosterFrame: Sendable {
     init(identity: String, image: UIImage?, seconds: Int) {
         self.identity = identity
         self.image = image
-        if seconds >= 3600 {
-            duration = String(format: "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
-        } else if seconds > 0 {
-            duration = String(format: "%d:%02d", seconds / 60, seconds % 60)
-        } else {
-            duration = nil
-        }
+        duration = seconds > 0 ? MovieClock.format(seconds) : nil
     }
 }
 
@@ -116,9 +110,7 @@ private actor PosterCache {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let asset = AVURLAsset(url: url)
         guard let time = try? await asset.load(.duration), !Task.isCancelled else { return nil }
-        let duration = time.seconds
-        let seconds = duration.isFinite && duration > 0 && duration < Double(Int32.max)
-            ? max(1, Int(duration.rounded())) : 0
+        let seconds = MovieClock.durationSeconds(time.seconds)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 512, height: 360)

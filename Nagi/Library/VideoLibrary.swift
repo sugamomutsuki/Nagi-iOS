@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Combine
 import UniformTypeIdentifiers
 
@@ -9,16 +10,42 @@ struct Movie: Identifiable, Hashable, Sendable {
     let modified: Date
     let rootID: String
     let parentID: String
+    // The navigation ID belongs to an entry in a folder. The storage ID identifies
+    // the underlying path independently of which overlapping mount supplied it.
+    let storageID: String
+    var migratableSubtitleIDs: [String]
     var name: String { url.deletingPathExtension().lastPathComponent }
+
+    init(id: String, url: URL, size: Int64, modified: Date, rootID: String, parentID: String,
+         storageID: String? = nil, migratableSubtitleIDs: [String] = []) {
+        self.id = id
+        self.url = url
+        self.size = size
+        self.modified = modified
+        self.rootID = rootID
+        self.parentID = parentID
+        self.storageID = storageID ?? id
+        self.migratableSubtitleIDs = migratableSubtitleIDs
+    }
+
+    static func isVideoURL(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        return ["mp4","m4v","mov","3gp","3g2","mpg","mpeg","m2ts","mts","ts","avi","mkv","webm"].contains(ext)
+            || UTType(filenameExtension: ext)?.conforms(to: .movie) == true
+    }
 }
 
-struct PlaybackEntry: Codable, Sendable {
+struct PlaybackEntry: Codable, Sendable, Equatable {
     let position: Double
     let duration: Double
     let finished: Bool
     let date: Date
     let fileSize: Int64
     let modified: Date
+    // Missing in 1.1.5. An explicit empty array prevents a new film from
+    // qualifying for legacy subtitle migration after its first play.
+    var legacySubtitleIDs: [String]? = nil
+    var sharedPath: String? = nil
     var fraction: Double {
         if finished { return 1 }
         return duration > 0 ? min(1, position / duration) : 0
@@ -68,6 +95,12 @@ private struct LibraryIndex: Sendable {
     var folders: [String: LibraryFolder] = [:]
     var movies: [String: Movie] = [:]
     var skipped = false
+    var aliases: [String: [String]] = [:]
+
+    var uniqueMovies: [Movie] {
+        if aliases.isEmpty { return Array(movies.values) }
+        return aliases.values.compactMap { ids in ids.min().flatMap { movies[$0] } }
+    }
 
     static func readDocuments() throws -> LibraryIndex {
         var index = LibraryIndex()
@@ -115,6 +148,8 @@ private struct LibraryIndex: Sendable {
             return folder
         }
 
+        let externalDirectory = root == LibraryFolder.localID ? nil
+            : url.resolvingSymlinksInPath().standardizedFileURL
         for file in files {
             try Task.checkCancellation()
             guard let values = try? file.resourceValues(forKeys: Self.keys) else {
@@ -132,11 +167,15 @@ private struct LibraryIndex: Sendable {
                 folder.size += child.size
                 folder.count += child.count
             } else if values.isRegularFile == true {
-                let ext = file.pathExtension.lowercased()
-                guard ["mp4","m4v","mov","3gp","3g2","mpg","mpeg","m2ts","mts","ts","avi","mkv","webm"].contains(ext)
-                    || UTType(filenameExtension: ext)?.conforms(to: .movie) == true else { continue }
+                guard Movie.isVideoURL(file) else { continue }
+                let shared = externalDirectory.map { directory -> String in
+                    let path = directory.appendingPathComponent(file.lastPathComponent, isDirectory: false)
+                        .path.precomposedStringWithCanonicalMapping
+                    return "external/" + Data(SHA256.hash(data: Data(path.utf8))).base64EncodedString()
+                }
                 let movie = Movie(id: childID, url: file, size: Int64(values.fileSize ?? 0),
-                                  modified: modified, rootID: root, parentID: id)
+                                  modified: modified, rootID: root, parentID: id, storageID: shared)
+                if let shared { aliases[shared, default: []].append(childID) }
                 folder.videos.append(movie)
                 folder.count += 1
                 folder.size += movie.size
@@ -196,9 +235,12 @@ final class VideoLibrary: ObservableObject {
     func isMount(_ id: String) -> Bool { saved.contains { $0.id == id } }
 
     var recent: [Movie] {
-        history.sorted { $0.value.date > $1.value.date }.compactMap { item in
+        var seen = Set<String>()
+        return history.sorted {
+            $0.value.date == $1.value.date ? $0.key < $1.key : $0.value.date > $1.value.date
+        }.compactMap { item in
             guard let movie = documents.movies[item.key] ?? index.movies[item.key],
-                  entry(movie) != nil else { return nil }
+                  entry(movie) != nil, seen.insert(movie.storageID).inserted else { return nil }
             return movie
         }
     }
@@ -207,7 +249,7 @@ final class VideoLibrary: ObservableObject {
     func find(_ text: String) -> [Movie] {
         guard !text.isEmpty else { return [] }
         let matches: (Movie) -> Bool = { $0.url.lastPathComponent.localizedStandardContains(text) }
-        return documents.movies.values.filter(matches) + index.movies.values.filter(matches)
+        return documents.movies.values.filter(matches) + index.uniqueMovies.filter(matches)
     }
 
     func start() {
@@ -261,7 +303,10 @@ final class VideoLibrary: ObservableObject {
             let scan = Task.detached(priority: .userInitiated) { try LibraryIndex.read(scopes) }
             await withTaskCancellationHandler {
                 if let result = try? await local.value, !Task.isCancelled { documents = result }
-                if let result = try? await scan.value, !Task.isCancelled { index = result }
+                if let result = try? await scan.value, !Task.isCancelled {
+                    index = result
+                    reconcileOverlaps()
+                }
             } onCancel: {
                 local.cancel()
                 scan.cancel()
@@ -330,6 +375,43 @@ final class VideoLibrary: ObservableObject {
         if let data = try? JSONEncoder().encode(saved) { UserDefaults.standard.set(data, forKey: rootKey) }
     }
 
+    // Keep the older per-mount keys on disk. If a provider is offline, its
+    // record survives. When it returns, the most recent valid position wins.
+    private func locations(for movie: Movie) -> [String] {
+        index.aliases[movie.storageID] ?? [movie.id]
+    }
+
+    private func reconcileOverlaps() {
+        var changed = false
+        var merged = history
+        for ids in index.aliases.values where ids.count > 1 {
+            let candidates = ids.compactMap { id -> (String, PlaybackEntry)? in
+                guard let movie = index.movies[id], let item = entry(movie) else { return nil }
+                return (id, item)
+            }.sorted { $0.1.date > $1.1.date }
+            guard var latest = candidates.first?.1 else { continue }
+            latest.sharedPath = index.movies[ids[0]]?.storageID
+            var seen = Set<String>()
+            latest.legacySubtitleIDs = candidates.flatMap { $0.1.legacySubtitleIDs ?? [$0.0] }
+                .filter { seen.insert($0).inserted }
+            for id in ids where merged[id] != latest {
+                guard let movie = index.movies[id], movie.size == latest.fileSize,
+                      movie.modified == latest.modified else { continue }
+                merged[id] = latest
+                changed = true
+            }
+        }
+        if changed { history = merged; saveHistory() }
+    }
+
+    func subtitleSource(for movie: Movie) -> Movie {
+        var result = movie
+        if let previous = entry(movie) {
+            result.migratableSubtitleIDs = previous.legacySubtitleIDs ?? [movie.id]
+        }
+        return result
+    }
+
     func entry(_ movie: Movie) -> PlaybackEntry? {
         guard let item = history[movie.id], item.fileSize == movie.size, item.modified == movie.modified else { return nil }
         return item
@@ -342,12 +424,15 @@ final class VideoLibrary: ObservableObject {
         guard position.isFinite, duration.isFinite, duration > 0 else { return }
         let item = PlaybackEntry(position: finished ? 0 : min(duration, max(0, position)),
                                  duration: duration, finished: finished, date: Date(),
-                                 fileSize: movie.size, modified: movie.modified)
-        history[movie.id] = item
+                                 fileSize: movie.size, modified: movie.modified,
+                                 legacySubtitleIDs: subtitleSource(for: movie).migratableSubtitleIDs,
+                                 sharedPath: movie.rootID == LibraryFolder.localID ? nil : movie.storageID)
+        for id in locations(for: movie) { history[id] = item }
         saveHistory()
     }
     func forget(_ movie: Movie) {
-        history.removeValue(forKey: movie.id)
+        let ids = Set(locations(for: movie))
+        history = history.filter { !ids.contains($0.key) && $0.value.sharedPath != movie.storageID }
         saveHistory()
     }
     func clearHistory() {
