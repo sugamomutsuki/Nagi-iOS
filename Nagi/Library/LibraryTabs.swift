@@ -38,6 +38,7 @@ struct LibraryTabs: View {
     @EnvironmentObject var library: VideoLibrary
     @Environment(\.scenePhase) private var phase
     @State private var page: LibraryPage = .folders
+    @State private var returnPage: LibraryPage = .folders
     @State private var folderPath: [String] = []
     @State private var picking = false
     @State private var pickedFolder: URL?
@@ -83,8 +84,10 @@ struct LibraryTabs: View {
             }
             Tab(value: LibraryPage.search, role: .search) {
                 NavigationStack {
-                    MovieSearch(query: query, order: order, actions: actions)
-                        .navigationTitle("搜索")
+                    MovieSearch(query: query, order: order, actions: actions) {
+                        if page == .search { page = returnPage }
+                    }
+                    .navigationTitle("搜索")
                 }
                 // A TabView-wide field can also appear when pulling down other pages.
                 .searchable(text: $query, prompt: "搜索全部文件夹")
@@ -93,11 +96,13 @@ struct LibraryTabs: View {
                 .autocorrectionDisabled()
             }
         }
-        // Let the system expand the separate search button and restore the previous
-        // tab on cancellation. Dismissing the keyboard alone keeps results visible.
+        // Keep the native field expansion. A tab-local search can collapse in
+        // place, so remember the actual origin, including the existing folder path.
         .tabViewSearchActivation(.searchTabSelection)
-        .onChange(of: page) { _, current in
-            if current != .search {
+        .onChange(of: page) { previous, current in
+            if current == .search {
+                returnPage = previous
+            } else {
                 searchFocused = false
                 query = ""
             }
@@ -286,6 +291,7 @@ private struct RecentsScreen: View {
 
 private struct MovieSearch: View {
     @EnvironmentObject private var library: VideoLibrary
+    @Environment(\.isSearching) private var isSearching
     #if DEBUG && targetEnvironment(simulator)
     @Environment(\.dismissSearch) private var dismissSearch
     #endif
@@ -293,6 +299,7 @@ private struct MovieSearch: View {
     let query: String
     let order: LibraryOrder
     let actions: VideoActions
+    let onCancel: () -> Void
 
     var body: some View {
         let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -302,6 +309,10 @@ private struct MovieSearch: View {
         }
         .scrollEdgeEffectStyle(.soft, for: .top)
         .scrollDismissesKeyboard(.interactively)
+        // Keyboard dismissal only changes focus. End the tab session on cancellation.
+        .onChange(of: isSearching) { _, active in
+            if !active { onCancel() }
+        }
         #if DEBUG && targetEnvironment(simulator)
         .onReceive(ProbeScreen.requests) { request in
             if case .cancelSearch = request { dismissSearch() }
