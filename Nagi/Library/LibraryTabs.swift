@@ -86,22 +86,27 @@ struct LibraryTabs: View {
                     MovieSearch(query: query, order: order, actions: actions)
                         .navigationTitle("搜索")
                 }
+                // A TabView-wide field can also appear when pulling down other pages.
+                .searchable(text: $query, prompt: "搜索全部文件夹")
+                .searchFocused($searchFocused)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
             }
         }
         // Let the system expand the separate search button and restore the previous
         // tab on cancellation. Dismissing the keyboard alone keeps results visible.
-        .searchable(text: $query, prompt: "搜索全部文件夹")
-        .searchFocused($searchFocused)
-        .textInputAutocapitalization(.never)
-        .autocorrectionDisabled()
         .tabViewSearchActivation(.searchTabSelection)
         .onChange(of: page) { _, current in
-            if current != .search { query = "" }
+            if current != .search {
+                searchFocused = false
+                query = ""
+            }
         }
         #if DEBUG && targetEnvironment(simulator)
         .onReceive(ProbeScreen.requests) { request in
             switch request {
             case .details(let movie): details = movie
+            case .recent: page = .recent
             case .settings: page = .settings
             case .search: page = .search
             case .library: page = .folders
@@ -281,6 +286,9 @@ private struct RecentsScreen: View {
 
 private struct MovieSearch: View {
     @EnvironmentObject private var library: VideoLibrary
+    #if DEBUG && targetEnvironment(simulator)
+    @Environment(\.dismissSearch) private var dismissSearch
+    #endif
     @AppStorage(NagiKeys.grid) private var grid = true
     let query: String
     let order: LibraryOrder
@@ -294,6 +302,11 @@ private struct MovieSearch: View {
         }
         .scrollEdgeEffectStyle(.soft, for: .top)
         .scrollDismissesKeyboard(.interactively)
+        #if DEBUG && targetEnvironment(simulator)
+        .onReceive(ProbeScreen.requests) { request in
+            if case .cancelSearch = request { dismissSearch() }
+        }
+        #endif
         .overlay {
             if !key.isEmpty && matches.isEmpty {
                 if library.scanning { ProgressView() }
