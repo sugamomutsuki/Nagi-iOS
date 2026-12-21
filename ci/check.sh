@@ -99,6 +99,11 @@ while (( SECONDS < deadline )); do
     for panel in "${panels[@]}"; do
       [[ -s "checks/Nagi-$panel.png" ]] || fail "Missing $panel screenshot"
     done
+    echo "Checking the search tab with real taps on the same simulator"
+    xcodebuild test -project Nagi.xcodeproj -scheme Nagi -configuration Debug \
+      -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$tmp/BuildData" \
+      -only-testing:NagiSearchUITests -parallel-testing-enabled NO -quiet
+    echo "PASS • Search tab first tap and re-selection"
     exit 0
   fi
   sleep 0.25
