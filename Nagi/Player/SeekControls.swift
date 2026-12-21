@@ -138,10 +138,21 @@ struct TimelineBar: View {
     @Environment(\.accessibilityReduceMotion) private var reduced
     @GestureState private var dragging = false
     @State private var origin: SeekOrigin?
+    @Namespace private var timelineSpace
+    @State private var highlight = CGPoint.zero
+
+    // The drag stays in the fixed timeline space as the glass lifts and grows.
+    static func highlightCenter(at point: CGPoint, in rect: CGRect) -> UnitPoint {
+        UnitPoint(
+            x: min(1, max(0, (point.x - rect.minX) / max(1, rect.width))),
+            y: min(1, max(0, (point.y - rect.minY) / max(1, rect.height)))
+        )
+    }
 
     var body: some View {
         GeometryReader { box in
             let active = session.scrubbing
+            let shape = Capsule()
             let clock = MovieClock(duration: session.duration, position: session.position)
             HStack(spacing: 10) {
                 Text(clock.elapsed).layoutPriority(1)
@@ -178,12 +189,24 @@ struct TimelineBar: View {
             .minimumScaleFactor(0.8)
             .padding(.horizontal, 15)
             .frame(width: box.size.width, height: 44)
-            .glassEffect(.regular.interactive(), in: .capsule)
+            .overlay {
+                GeometryReader { surface in
+                    let rect = surface.frame(in: .named(timelineSpace))
+                    let center = Self.highlightCenter(at: highlight, in: rect)
+                    shape.fill(RadialGradient(colors: [.white.opacity(0.25), .clear],
+                        center: center, startRadius: 0, endRadius: 86))
+                        .transaction { $0.animation = nil }
+                }
+                .opacity(origin == nil ? 0 : 1)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+            .glassEffect(.regular.interactive(), in: shape)
             .scaleEffect(x: active && !reduced ? 1.022 : 1, y: active && !reduced ? 1.105 : 1)
             .offset(y: active && !reduced ? -3 : 0)
             .animation(reduced ? nil : .snappy(duration: 0.23), value: active)
-            .contentShape(Capsule())
-            .highPriorityGesture(DragGesture(minimumDistance: 4, coordinateSpace: .local)
+            .contentShape(shape)
+            .highPriorityGesture(DragGesture(minimumDistance: 4, coordinateSpace: .named(timelineSpace))
                 .updating($dragging) { _, state, _ in state = true }
                 .onChanged { move($0, width: box.size.width, ended: false) }
                 .onEnded { move($0, width: box.size.width, ended: true) })
@@ -196,6 +219,7 @@ struct TimelineBar: View {
             .onChange(of: session.scrubbing) { _, active in if !active { origin = nil } }
         }
         .frame(height: 44)
+        .coordinateSpace(.named(timelineSpace))
     }
 
     private func move(_ drag: DragGesture.Value, width: CGFloat, ended: Bool) {
@@ -211,6 +235,7 @@ struct TimelineBar: View {
             haptics.begin()
         }
         guard let initial = origin else { return }
+        highlight = drag.location
         let target = initial.target(drag.translation.width)
         haptics.update(target, from: initial, ended: ended)
         if ended { origin = nil }

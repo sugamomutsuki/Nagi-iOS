@@ -460,6 +460,19 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
               swipe.target(120) == 66, swipe.target(-120) == 54 else {
             throw CheckError("Relative seek mapping or boundary clamp failed")
         }
+        for rect in [CGRect(x: 0, y: 0, width: 345, height: 44),
+                     CGRect(x: -8.8, y: -5.31, width: 817.6, height: 48.62)] {
+            let xs: [CGFloat] = [rect.minX - 20, 0, rect.midX, rect.maxX - 10, rect.maxX + 20]
+            let ys: [CGFloat] = [rect.minY - 10, 5, rect.midY, rect.maxY + 10]
+            for x in xs {
+                for y in ys {
+                    let center = TimelineBar.highlightCenter(at: CGPoint(x: x, y: y), in: rect)
+                    guard abs(rect.minX + center.x * rect.width - min(rect.maxX, max(rect.minX, x))) < 0.001,
+                          abs(rect.minY + center.y * rect.height - min(rect.maxY, max(rect.minY, y))) < 0.001
+                    else { throw CheckError("Timeline highlight drifted from the touch") }
+                }
+            }
+        }
         try await capture(name: "library")
         try checkNavigation("library")
         try await checkSubtitles(SubtitleController(), item: AVPlayerItem(url: one.url), movie: one)
@@ -482,6 +495,13 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         try await Task.sleep(for: .milliseconds(900))
         try checkNavigation("second selection", searchFocused: true)
         try await capture(.searchText("Beach"), name: "search-results")
+        try await capture(.cancelSearch, name: "after-results")
+        try checkNavigation("cancel with results", searchFocused: false)
+        ProbeScreen.requests.send(.search)
+        try await Task.sleep(for: .milliseconds(650))
+        try checkNavigation("reopen after cancellation", searchFocused: true)
+        ProbeScreen.requests.send(.searchText("Beach"))
+        try await Task.sleep(for: .milliseconds(300))
         try await capture(.focusSearch(false), name: "search-unfocused")
         try await capture(.searchText(""), name: "search-idle")
         ProbeScreen.requests.send(.focusSearch(true))

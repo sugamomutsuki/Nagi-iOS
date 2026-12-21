@@ -173,6 +173,7 @@ struct SubtitlePanel: View {
                         Image(systemName: "chevron.left").frame(width: 44, height: 44).contentShape(Rectangle())
                     }
                     .buttonStyle(GlassPress())
+                    .panelControl()
                     .accessibilityLabel("返回")
                 }
                 Text(page.rawValue).font(.headline)
@@ -185,6 +186,7 @@ struct SubtitlePanel: View {
                         .frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .panelControl()
                 .accessibilityLabel("关闭")
             }
             Divider()
@@ -284,6 +286,7 @@ struct SubtitlePanel: View {
                                normal: 100, haptics: haptics)
                 Text("\(Int((controller.style.size * 100).rounded()))%").monospacedDigit()
             }
+            .panelControl()
             HStack {
                 Text("颜色")
                 Spacer()
@@ -302,24 +305,29 @@ struct SubtitlePanel: View {
                             .frame(width: 34, height: 38)
                     }
                     .buttonStyle(GlassPress())
+                    .panelControl()
                     .accessibilityLabel(ink.rawValue)
                     .accessibilityAddTraits(controller.style.ink == ink ? .isSelected : [])
                 }
             }
             Toggle("黑色描边", isOn: $controller.style.outline)
+                .panelControl()
             HStack {
                 Text("上下位置")
                 SubtitleSlider(value: $controller.style.lift, range: 2...65, step: 1, interval: 3,
                                normal: 6, haptics: haptics)
             }
+            .panelControl()
             Divider()
             Stepper(value: delay, in: -50...50) {
                 Text(String(format: "延迟 %+.1f 秒", abs(controller.delay) < 0.05 ? 0 : controller.delay))
                     .monospacedDigit()
             }
             .accessibilityValue(String(format: "%+.1f 秒", Double(delay.wrappedValue) / 10))
+            .panelControl()
             Text("负值提前显示，正值推迟显示。").font(.caption).foregroundStyle(.secondary)
             Toggle("截图包含字幕", isOn: $controller.style.includeInPNG)
+                .panelControl()
             Button {
                 controller.style = SubtitleStyle()
                 controller.delay = 0
