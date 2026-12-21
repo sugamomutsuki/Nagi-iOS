@@ -98,6 +98,7 @@ struct LibraryTabs: View {
                         .navigationBarTitleDisplayMode(.large)
                         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
                                     prompt: "搜索全部文件夹")
+                        .searchPresentationToolbarBehavior(.avoidHidingContent)
                         .searchFocused($searchFocused)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -310,18 +311,17 @@ private struct MovieSearch: View {
     var body: some View {
         let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let matches = order.videos(library.find(key))
-        // Keep the navigation content and results scroller mounted throughout
-        // cancellation. Let the native search controller animate the title.
+        // Focus changes should never swap out the navigation content. Only
+        // install a results scroller for actual results, not for an empty field.
         Color.clear
             .overlay {
-                ScrollView {
-                    if !matches.isEmpty {
+                if !matches.isEmpty {
+                    ScrollView {
                         LibraryItems(folders: [], movies: matches, grid: grid, actions: actions, showLocation: true)
                     }
+                    .scrollEdgeEffectStyle(.soft, for: .top)
+                    .scrollDismissesKeyboard(.interactively)
                 }
-                .scrollDisabled(matches.isEmpty)
-                .scrollEdgeEffectStyle(.soft, for: .top)
-                .scrollDismissesKeyboard(.interactively)
             }
             #if DEBUG && targetEnvironment(simulator)
             .onReceive(ProbeScreen.requests) { request in
