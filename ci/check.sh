@@ -4,6 +4,14 @@ cd "$(dirname "$0")/.."
 mkdir -p checks
 tmp=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/nagi-simulator.XXXXXXXX")
 udid=""
+video_pid=""
+stop_recording() {
+  if [[ -n "$video_pid" ]]; then
+    kill -INT "$video_pid" 2>/dev/null || true
+    wait "$video_pid" || cat "$tmp/record.log"
+    video_pid=""
+  fi
+}
 bundle=org.nagiplayer.ios
 fail() { echo "error: $*" >&2; exit 1; }
 trap 'echo "error: simulator check failed on line $LINENO" >&2' ERR
@@ -12,6 +20,7 @@ finish() {
   local status=$?
   trap - EXIT ERR
   set +e
+  stop_recording
   if [[ -n "$udid" ]]; then
     if (( status != 0 )); then
       echo "error: Nagi simulator probe failed"
@@ -80,7 +89,7 @@ xcrun simctl launch "$udid" "$bundle" -NagiProbe
 # The app holds each view until simctl finishes and we clear its marker.
 # The single deadline also bounds a stuck view or missing response.
 deadline=$((SECONDS+300))
-panels=(library information recent settings search search-results search-unfocused search-idle
+panels=(library information recent settings search search-results after-results search-unfocused search-idle
         after-search recent-return library-return player captions subtitle-settings speed options
         queue-return home-player home-return)
 while (( SECONDS < deadline )); do
@@ -88,6 +97,13 @@ while (( SECONDS < deadline )); do
     marker="$documents/capture-$panel.txt"
     if [[ -f "$marker" ]]; then
       xcrun simctl io "$udid" screenshot "checks/Nagi-$panel.png"
+      # Settled frames cannot show a brief flash during keyboard dismissal.
+      if [[ "$panel" == search ]]; then
+        xcrun simctl io "$udid" recordVideo --codec=h264 checks/Nagi-search-cancel.mp4 >"$tmp/record.log" 2>&1 &
+        video_pid=$!
+      elif [[ "$panel" == after-search ]]; then
+        stop_recording
+      fi
       rm "$marker"
     fi
   done
