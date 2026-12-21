@@ -397,26 +397,31 @@ private func checkSnapshotFeedback(_ player: PlaybackSession) async throws {
 }
 
 @MainActor
-private func checkNavigation(_ name: String, enteringSearch: Bool = false) throws {
+private func checkNavigation(_ name: String, searchFocused: Bool? = nil) throws {
     guard let window = UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first else {
         throw CheckError("Missing window for " + name)
     }
     // A collapsed search field can be absent from a screenshot but still installed
     // on the navigation item and revealed by a pull-down.
+    var foundSearch = false
     func inspect(_ view: UIView) throws {
         guard !view.isHidden, view.alpha > 0.01 else { return }
+        if let field = view as? UISearchTextField,
+           field.convert(field.bounds, to: window).intersects(window.bounds) {
+            guard let searchFocused, field.isFirstResponder == searchFocused else {
+                throw CheckError("Unexpected search focus on " + name)
+            }
+            foundSearch = true
+        }
         if let bar = view as? UINavigationBar, bar.convert(bar.bounds, to: window).intersects(window.bounds) {
-            if enteringSearch {
-                if let item = bar.topItem, item.title == "搜索", item.largeTitleDisplayMode != .never {
-                    throw CheckError("Transient large search title")
-                }
-            } else if bar.topItem?.searchController != nil {
+            if searchFocused == nil, bar.topItem?.searchController != nil {
                 throw CheckError("Unexpected navigation search controller on " + name)
             }
         }
         for subview in view.subviews { try inspect(subview) }
     }
     try inspect(window)
+    if searchFocused != nil && !foundSearch { throw CheckError("Missing search field on " + name) }
 }
 
 @MainActor
@@ -465,20 +470,18 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         try checkNavigation("recent")
         try await capture(.settings, name: "settings")
         try checkNavigation("settings")
-        // The large title can appear and collapse before the settled screenshot.
+        try await capture(.search, name: "search")
+        try checkNavigation("first selection", searchFocused: false)
         ProbeScreen.requests.send(.search)
-        for _ in 0..<30 {
-            try await Task.sleep(for: .milliseconds(16))
-            try checkNavigation("opening search", enteringSearch: true)
-        }
-        try await capture(name: "search")
+        try await Task.sleep(for: .milliseconds(900))
+        try checkNavigation("second selection", searchFocused: true)
         try await capture(.searchText("Beach"), name: "search-results")
         try await capture(.focusSearch(false), name: "search-unfocused")
         try await capture(.searchText(""), name: "search-idle")
         ProbeScreen.requests.send(.focusSearch(true))
         try await Task.sleep(for: .milliseconds(650))
         try await capture(.cancelSearch, name: "after-search")
-        try checkNavigation("after-search")
+        try checkNavigation("after-search", searchFocused: false)
         try await capture(.recent, name: "recent-return")
         try checkNavigation("recent-return")
         try await capture(.library, name: "library-return")

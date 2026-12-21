@@ -138,7 +138,6 @@ struct TimelineBar: View {
     @Environment(\.accessibilityReduceMotion) private var reduced
     @GestureState private var dragging = false
     @State private var origin: SeekOrigin?
-    @State private var highlight: CGFloat = 0.5
 
     var body: some View {
         GeometryReader { box in
@@ -180,11 +179,6 @@ struct TimelineBar: View {
             .padding(.horizontal, 15)
             .frame(width: box.size.width, height: 44)
             .glassEffect(.regular.interactive(), in: .capsule)
-            .overlay {
-                Capsule().fill(RadialGradient(colors: [.white.opacity(0.25), .clear],
-                    center: UnitPoint(x: highlight, y: 0.5), startRadius: 0, endRadius: 86))
-                    .opacity(origin == nil ? 0 : 1).allowsHitTesting(false)
-            }
             .scaleEffect(x: active && !reduced ? 1.022 : 1, y: active && !reduced ? 1.105 : 1)
             .offset(y: active && !reduced ? -3 : 0)
             .animation(reduced ? nil : .snappy(duration: 0.23), value: active)
@@ -217,7 +211,6 @@ struct TimelineBar: View {
             haptics.begin()
         }
         guard let initial = origin else { return }
-        highlight = min(1, max(0, drag.location.x / max(width, 1)))
         let target = initial.target(drag.translation.width)
         haptics.update(target, from: initial, ended: ended)
         if ended { origin = nil }

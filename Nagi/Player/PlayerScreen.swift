@@ -442,7 +442,6 @@ struct PlayerScreen: View {
                                     .background(.white.opacity(speed == session.rate ? 0.26 : 0.08), in: Capsule())
                             }
                             .buttonStyle(GlassPress(round: false))
-                            .panelControl()
                             .accessibilityAddTraits(speed == session.rate ? .isSelected : [])
                         }
                     }
@@ -474,7 +473,6 @@ struct PlayerScreen: View {
             Divider()
             Toggle(isOn: $ambient) { Label("氛围模式", systemImage: "light.max") }
                 .frame(minHeight: 52)
-                .panelControl()
             Divider()
             Button { openMenu(.info) } label: {
                 HStack {
