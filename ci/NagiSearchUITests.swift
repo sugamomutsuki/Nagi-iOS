@@ -1,8 +1,29 @@
 import XCTest
+import UIKit
 
 final class NagiSearchUITests: XCTestCase {
+    // A hidden title still reserves its full height. Check the rendered text
+    // just above the field on the portrait iPhone, not only the field's frame.
     @MainActor
-    func testSearchTabReselection() {
+    private func checkTitle(_ app: XCUIApplication, field: XCUIElement) throws {
+        let bottom = field.frame.minY
+        let screen = try XCTUnwrap(XCUIScreen.main.screenshot().image.cgImage)
+        let scale = CGFloat(screen.width) / app.frame.width
+        let rect = CGRect(x: 0, y: (bottom - 52) * scale, width: 110 * scale, height: 52 * scale)
+        let title = try XCTUnwrap(screen.cropping(to: rect.integral))
+        var pixels = [UInt8](repeating: 0, count: 110 * 52)
+        try pixels.withUnsafeMutableBytes { buffer in
+            let context = try XCTUnwrap(CGContext(data: buffer.baseAddress, width: 110, height: 52,
+                bitsPerComponent: 8, bytesPerRow: 110, space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue))
+            context.draw(title, in: CGRect(x: 0, y: 0, width: 110, height: 52))
+        }
+        XCTAssertGreaterThan(pixels.filter { $0 < 90 }.count, 180)
+        XCTAssertGreaterThan(pixels.filter { $0 > 165 }.count, 180)
+    }
+
+    @MainActor
+    func testSearchTabReselection() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launch()
@@ -17,6 +38,7 @@ final class NagiSearchUITests: XCTestCase {
         XCTAssertFalse(app.keyboards.firstMatch.waitForExistence(timeout: 0.8))
         XCTAssertTrue(tab.isHittable)
         let idleY = field.frame.midY
+        try checkTitle(app, field: field)
         tab.tap()
 
         // Type through the app without tapping the field. This also tests focus
@@ -41,6 +63,7 @@ final class NagiSearchUITests: XCTestCase {
             XCTAssertTrue(tab.isSelected)
             XCTAssertFalse(app.keyboards.firstMatch.exists)
             XCTAssertEqual(field.frame.midY, idleY, accuracy: 2)
+            try checkTitle(app, field: field)
             XCTAssertNotEqual(field.value as? String, "726")
         }
     }
