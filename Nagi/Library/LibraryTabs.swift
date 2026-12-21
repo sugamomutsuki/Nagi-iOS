@@ -312,11 +312,18 @@ private struct MovieSearch: View {
     var body: some View {
         let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let matches = order.videos(library.find(key))
-        ScrollView {
-            LibraryItems(folders: [], movies: matches, grid: grid, actions: actions, showLocation: true)
+        // An empty results scroller can start the native search drawer one
+        // title-height down. Keep the idle page still until search begins.
+        ZStack {
+            Color.clear
+            if isSearching || !key.isEmpty {
+                ScrollView {
+                    LibraryItems(folders: [], movies: matches, grid: grid, actions: actions, showLocation: true)
+                }
+                .scrollEdgeEffectStyle(.soft, for: .top)
+                .scrollDismissesKeyboard(.interactively)
+            }
         }
-        .scrollEdgeEffectStyle(.soft, for: .top)
-        .scrollDismissesKeyboard(.interactively)
         .toolbar(isSearching ? .hidden : .automatic, for: .tabBar)
         #if DEBUG && targetEnvironment(simulator)
         .onReceive(ProbeScreen.requests) { request in
