@@ -94,11 +94,12 @@ struct LibraryTabs: View {
             Tab("搜索", systemImage: "magnifyingglass", value: LibraryPage.search) {
                 NavigationStack {
                     MovieSearch(query: query, order: order, actions: actions)
+                        // The native search controller replaces this title row
+                        // as the field activates, then restores it on cancel.
                         .navigationTitle("搜索")
-                        .navigationBarTitleDisplayMode(.large)
+                        .toolbarTitleDisplayMode(.inlineLarge)
                         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
                                     prompt: "搜索全部文件夹")
-                        .searchPresentationToolbarBehavior(.avoidHidingContent)
                         .searchFocused($searchFocused)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
