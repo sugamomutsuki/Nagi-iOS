@@ -5,8 +5,24 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		2DF348A50000000000000011 /* NagiSearchUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2DF348A50000000000000012 /* NagiSearchUITests.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		2DF348A50000000000000018 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 2DF348A50000000000000009 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 2DF348A50000000000000006;
+			remoteInfo = Nagi;
+		};
+/* End PBXContainerItemProxy section */
+
 /* Begin PBXFileReference section */
 		2DF348A50000000000000001 /* Nagi.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Nagi.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		2DF348A50000000000000012 /* NagiSearchUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NagiSearchUITests.swift; path = ci/NagiSearchUITests.swift; sourceTree = "<group>"; };
+		2DF348A50000000000000013 /* NagiSearchUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = NagiSearchUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -35,6 +51,12 @@
 			files = ();
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		2DF348A50000000000000015 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -42,13 +64,17 @@
 			isa = PBXGroup;
 			children = (
 				2DF348A50000000000000002 /* Nagi */,
+				2DF348A50000000000000012 /* NagiSearchUITests.swift */,
 				2DF348A50000000000000005 /* Products */,
 			);
 			sourceTree = "<group>";
 		};
 		2DF348A50000000000000005 /* Products */ = {
 			isa = PBXGroup;
-			children = (2DF348A50000000000000001 /* Nagi.app */,);
+			children = (
+				2DF348A50000000000000001 /* Nagi.app */,
+				2DF348A50000000000000013 /* NagiSearchUITests.xctest */,
+			);
 			name = Products;
 			sourceTree = "<group>";
 		};
@@ -72,6 +98,22 @@
 			productReference = 2DF348A50000000000000001 /* Nagi.app */;
 			productType = "com.apple.product-type.application";
 		};
+		2DF348A50000000000000019 /* NagiSearchUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 2DF348A5000000000000001A /* Test configurations */;
+			buildPhases = (
+				2DF348A50000000000000014 /* Sources */,
+				2DF348A50000000000000015 /* Frameworks */,
+				2DF348A50000000000000016 /* Resources */,
+			);
+			buildRules = ();
+			dependencies = (2DF348A50000000000000017 /* PBXTargetDependency */,);
+			name = NagiSearchUITests;
+			packageProductDependencies = ();
+			productName = NagiSearchUITests;
+			productReference = 2DF348A50000000000000013 /* NagiSearchUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -83,6 +125,7 @@
 				LastUpgradeCheck = 2700;
 				TargetAttributes = {
 					2DF348A50000000000000006 = { CreatedOnToolsVersion = 27.0; };
+					2DF348A50000000000000019 = { CreatedOnToolsVersion = 27.0; TestTargetID = 2DF348A50000000000000006; };
 				};
 			};
 			buildConfigurationList = 2DF348A5000000000000000E;
@@ -95,7 +138,10 @@
 			productRefGroup = 2DF348A50000000000000005 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
-			targets = (2DF348A50000000000000006 /* Nagi */,);
+			targets = (
+				2DF348A50000000000000006 /* Nagi */,
+				2DF348A50000000000000019 /* NagiSearchUITests */,
+			);
 		};
 /* End PBXProject section */
 
@@ -104,6 +150,12 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		2DF348A50000000000000014 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (2DF348A50000000000000011 /* NagiSearchUITests.swift in Sources */,);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
@@ -115,7 +167,21 @@
 			files = ();
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		2DF348A50000000000000016 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		2DF348A50000000000000017 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 2DF348A50000000000000006 /* Nagi */;
+			targetProxy = 2DF348A50000000000000018 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		2DF348A5000000000000000A /* Debug */ = {
@@ -156,7 +222,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 12;
+				CURRENT_PROJECT_VERSION = 13;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Nagi/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Nagi;
@@ -166,7 +232,7 @@
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks",);
-				MARKETING_VERSION = 1.1.9;
+				MARKETING_VERSION = 1.1.10;
 				PRODUCT_BUNDLE_IDENTIFIER = org.nagiplayer.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -184,7 +250,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 12;
+				CURRENT_PROJECT_VERSION = 13;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Nagi/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Nagi;
@@ -194,7 +260,7 @@
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks",);
-				MARKETING_VERSION = 1.1.9;
+				MARKETING_VERSION = 1.1.10;
 				PRODUCT_BUNDLE_IDENTIFIER = org.nagiplayer.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -204,6 +270,32 @@
 				SWIFT_DEFAULT_ACTOR_ISOLATION = nonisolated;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		2DF348A5000000000000001B /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = org.nagiplayer.ios.NagiSearchUITests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_TARGET_NAME = Nagi;
+			};
+			name = Debug;
+		};
+		2DF348A5000000000000001C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = org.nagiplayer.ios.NagiSearchUITests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_TARGET_NAME = Nagi;
 			};
 			name = Release;
 		};
@@ -219,6 +311,12 @@
 		2DF348A5000000000000000F /* Target configurations */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (2DF348A5000000000000000C /* Debug */, 2DF348A5000000000000000D /* Release */,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		2DF348A5000000000000001A /* Test configurations */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (2DF348A5000000000000001B /* Debug */, 2DF348A5000000000000001C /* Release */,);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
