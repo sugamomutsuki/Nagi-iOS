@@ -2,13 +2,10 @@ import XCTest
 import UIKit
 
 final class NagiSearchUITests: XCTestCase {
-    // A hidden title still reserves its full height. Check the rendered text
-    // just above the field on the portrait iPhone, not only the field's frame.
-    @MainActor
-    private func checkTitle(_ app: XCUIApplication, field: XCUIElement) throws {
-        let bottom = field.frame.minY
-        let screen = try XCTUnwrap(XCUIScreen.main.screenshot().image.cgImage)
-        let scale = CGFloat(screen.width) / app.frame.width
+    // Measure visible glyphs in the same strip on both pages. A hidden
+    // title can still reserve its full height in the navigation bar.
+    private func titleBounds(_ screen: CGImage, width: CGFloat, bottom: CGFloat) throws -> CGRect {
+        let scale = CGFloat(screen.width) / width
         let rect = CGRect(x: 0, y: (bottom - 52) * scale, width: 110 * scale, height: 52 * scale)
         let title = try XCTUnwrap(screen.cropping(to: rect.integral))
         var pixels = [UInt8](repeating: 0, count: 110 * 52)
@@ -18,8 +15,26 @@ final class NagiSearchUITests: XCTestCase {
                 bitmapInfo: CGImageAlphaInfo.none.rawValue))
             context.draw(title, in: CGRect(x: 0, y: 0, width: 110, height: 52))
         }
-        XCTAssertGreaterThan(pixels.filter { $0 < 90 }.count, 180)
-        XCTAssertGreaterThan(pixels.filter { $0 > 165 }.count, 180)
+        let darkBackground = pixels[0] < 128
+        let ink = pixels.indices.filter { darkBackground ? pixels[$0] > 165 : pixels[$0] < 90 }
+        XCTAssertGreaterThan(ink.count, 180)
+        let xs = ink.map { $0 % 110 }
+        let ys = ink.map { $0 / 110 }
+        let left = try XCTUnwrap(xs.min())
+        let top = try XCTUnwrap(ys.min())
+        return try CGRect(x: left, y: top, width: XCTUnwrap(xs.max()) - left + 1,
+                          height: XCTUnwrap(ys.max()) - top + 1)
+    }
+
+    @MainActor
+    private func checkTitle(_ app: XCUIApplication, field: XCUIElement, settings: CGImage) throws {
+        let screen = try XCTUnwrap(XCUIScreen.main.screenshot().image.cgImage)
+        let bottom = field.frame.minY - 6
+        let reference = try titleBounds(settings, width: app.frame.width, bottom: bottom)
+        let search = try titleBounds(screen, width: app.frame.width, bottom: bottom)
+        XCTAssertEqual(search.midY, reference.midY, accuracy: 2)
+        XCTAssertEqual(search.minX, reference.minX, accuracy: 2)
+        XCTAssertEqual(search.height, reference.height, accuracy: 2)
     }
 
     @MainActor
@@ -30,6 +45,9 @@ final class NagiSearchUITests: XCTestCase {
 
         let tab = app.tabBars.buttons["搜索"]
         XCTAssertTrue(tab.waitForExistence(timeout: 10))
+        app.tabBars.buttons["设置"].tap()
+        XCTAssertTrue(app.switches.firstMatch.waitForExistence(timeout: 5))
+        let settings = try XCTUnwrap(XCUIScreen.main.screenshot().image.cgImage)
         tab.tap()
 
         let field = app.searchFields.firstMatch
@@ -39,7 +57,7 @@ final class NagiSearchUITests: XCTestCase {
         XCTAssertTrue(tab.isHittable)
         let idleY = field.frame.midY
         let idleWidth = field.frame.width
-        try checkTitle(app, field: field)
+        try checkTitle(app, field: field, settings: settings)
         tab.tap()
 
         // Type through the app without tapping the field. This also tests focus
@@ -50,9 +68,8 @@ final class NagiSearchUITests: XCTestCase {
         // Tap the separate cancel button, not the field's clear-text button.
         for withText in [true, false] {
             if !withText { field.tap() }
-            // Both reselecting the tab and tapping the field should move the
-            // search bar up into the space formerly occupied by the title.
-            XCTAssertEqual(idleY - field.frame.midY, 50, accuracy: 14)
+            // Editing collapses both the toolbar and the large title.
+            XCTAssertEqual(idleY - field.frame.midY, 100, accuracy: 14)
             XCTAssertLessThan(field.frame.width, idleWidth)
             let cancel = app.buttons.matching(NSPredicate(format: "label IN %@",
                 ["Cancel", "取消", "Close", "关闭"])).firstMatch
@@ -69,7 +86,7 @@ final class NagiSearchUITests: XCTestCase {
             XCTAssertFalse(app.keyboards.firstMatch.exists)
             XCTAssertEqual(field.frame.midY, idleY, accuracy: 2)
             XCTAssertEqual(field.frame.width, idleWidth, accuracy: 2)
-            try checkTitle(app, field: field)
+            try checkTitle(app, field: field, settings: settings)
             XCTAssertNotEqual(field.value as? String, "726")
         }
     }
