@@ -3,7 +3,7 @@ import SwiftUI
 private enum LibraryPage: Hashable { case folders, recent, settings, search }
 
 private extension View {
-    /// Only the Search page owns a search field.
+    /// Only the search tab owns a search field.
     func libraryNavigation() -> some View {
         scrollEdgeEffectStyle(.soft, for: .top)
             .toolbar(removing: .search)
@@ -66,8 +66,7 @@ struct LibraryTabs: View {
         }, remove: { removing = $0 })
     }
 
-    // A repeated selection has no value change for onChange to observe.
-    // Let the native search field drive title, cancel button and keyboard transitions.
+    // Reselecting a tab doesn't change its value, so handle that tap in the binding.
     private func select(_ destination: LibraryPage) {
         if destination == .search && page == .search {
             searchFocused = true
@@ -300,7 +299,6 @@ private struct RecentsScreen: View {
 
 private struct MovieSearch: View {
     @EnvironmentObject private var library: VideoLibrary
-    @Environment(\.isSearching) private var isSearching
     #if DEBUG && targetEnvironment(simulator)
     @Environment(\.dismissSearch) private var dismissSearch
     #endif
@@ -312,34 +310,34 @@ private struct MovieSearch: View {
     var body: some View {
         let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let matches = order.videos(library.find(key))
-        // An empty results scroller can start the native search drawer one
-        // title-height down. Keep the idle page still until search begins.
-        ZStack {
-            Color.clear
-            if isSearching || !key.isEmpty {
+        // Keep the navigation content and results scroller mounted throughout
+        // cancellation. Let the native search controller animate the title.
+        Color.clear
+            .overlay {
                 ScrollView {
-                    LibraryItems(folders: [], movies: matches, grid: grid, actions: actions, showLocation: true)
+                    if !matches.isEmpty {
+                        LibraryItems(folders: [], movies: matches, grid: grid, actions: actions, showLocation: true)
+                    }
                 }
+                .scrollDisabled(matches.isEmpty)
                 .scrollEdgeEffectStyle(.soft, for: .top)
                 .scrollDismissesKeyboard(.interactively)
             }
-        }
-        .toolbar(isSearching ? .hidden : .automatic, for: .tabBar)
-        #if DEBUG && targetEnvironment(simulator)
-        .onReceive(ProbeScreen.requests) { request in
-            if case .cancelSearch = request { dismissSearch() }
-        }
-        #endif
-        .overlay {
-            if key.isEmpty {
-                ContentUnavailableView("搜索影片", systemImage: "magnifyingglass",
-                                       description: Text("输入影片名称以搜索所有文件夹"))
-                    .allowsHitTesting(false)
-            } else if matches.isEmpty {
-                if library.scanning { ProgressView() }
-                else { ContentUnavailableView.search(text: key) }
+            #if DEBUG && targetEnvironment(simulator)
+            .onReceive(ProbeScreen.requests) { request in
+                if case .cancelSearch = request { dismissSearch() }
             }
-        }
+            #endif
+            .overlay {
+                if key.isEmpty {
+                    ContentUnavailableView("搜索影片", systemImage: "magnifyingglass",
+                                           description: Text("输入影片名称以搜索所有文件夹"))
+                        .allowsHitTesting(false)
+                } else if matches.isEmpty {
+                    if library.scanning { ProgressView() }
+                    else { ContentUnavailableView.search(text: key) }
+                }
+            }
     }
 }
 
