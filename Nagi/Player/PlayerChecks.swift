@@ -411,6 +411,12 @@ private func checkNavigation(_ name: String, searchFocused: Bool? = nil) throws 
             guard let searchFocused, field.isFirstResponder == searchFocused else {
                 throw CheckError("Unexpected search focus on " + name)
             }
+            // On the portrait iPhone fixture the collapsed field sits ~75 pt
+            // below the safe area. The expanded title adds a full row.
+            if !searchFocused {
+                let y = field.convert(field.bounds, to: window).midY - window.safeAreaInsets.top
+                guard y > 100 else { throw CheckError("Collapsed search title on \(name), field y=\(y)") }
+            }
             foundSearch = true
         }
         if let bar = view as? UINavigationBar, bar.convert(bar.bounds, to: window).intersects(window.bounds) {
