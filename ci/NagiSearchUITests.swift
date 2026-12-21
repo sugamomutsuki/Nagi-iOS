@@ -38,6 +38,7 @@ final class NagiSearchUITests: XCTestCase {
         XCTAssertFalse(app.keyboards.firstMatch.waitForExistence(timeout: 0.8))
         XCTAssertTrue(tab.isHittable)
         let idleY = field.frame.midY
+        let idleWidth = field.frame.width
         try checkTitle(app, field: field)
         tab.tap()
 
@@ -48,7 +49,11 @@ final class NagiSearchUITests: XCTestCase {
 
         // Tap the separate cancel button, not the field's clear-text button.
         for withText in [true, false] {
-            if !withText { tab.tap() }
+            if !withText { field.tap() }
+            // Both reselecting the tab and tapping the field should move the
+            // search bar up into the space formerly occupied by the title.
+            XCTAssertEqual(idleY - field.frame.midY, 50, accuracy: 14)
+            XCTAssertLessThan(field.frame.width, idleWidth)
             let cancel = app.buttons.matching(NSPredicate(format: "label IN %@",
                 ["Cancel", "取消", "Close", "关闭"])).firstMatch
             if cancel.waitForExistence(timeout: 1) {
@@ -63,6 +68,7 @@ final class NagiSearchUITests: XCTestCase {
             XCTAssertTrue(tab.isSelected)
             XCTAssertFalse(app.keyboards.firstMatch.exists)
             XCTAssertEqual(field.frame.midY, idleY, accuracy: 2)
+            XCTAssertEqual(field.frame.width, idleWidth, accuracy: 2)
             try checkTitle(app, field: field)
             XCTAssertNotEqual(field.value as? String, "726")
         }

@@ -116,10 +116,14 @@ while (( SECONDS < deadline )); do
       [[ -s "checks/Nagi-$panel.png" ]] || fail "Missing $panel screenshot"
     done
     echo "Checking the search tab with real taps on the same simulator"
+    # Capture the actual tab tap, direct field tap and both cancel animations.
+    xcrun simctl io "$udid" recordVideo --codec=h264 checks/Nagi-search-taps.mp4 >"$tmp/record.log" 2>&1 &
+    video_pid=$!
     xcodebuild test -project Nagi.xcodeproj -scheme Nagi -configuration Debug \
       -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$tmp/BuildData" \
       -only-testing:NagiSearchUITests -parallel-testing-enabled NO -quiet
-    echo "PASS • Search tab first tap and re-selection"
+    stop_recording
+    echo "PASS • Search tab selection, re-selection, direct tap and cancellation"
     exit 0
   fi
   sleep 0.25
