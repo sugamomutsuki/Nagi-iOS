@@ -411,10 +411,10 @@ private func checkNavigation(_ name: String, searchFocused: Bool? = nil) throws 
             guard let searchFocused, field.isFirstResponder == searchFocused else {
                 throw CheckError("Unexpected search focus on " + name)
             }
-            // The field occupies the title row while editing, and sits
-            // one row below it when idle on the portrait iPhone fixture.
+            // On this portrait iPhone, the idle drawer sits below both
+            // the toolbar and the expanded large title.
             let y = field.convert(field.bounds, to: window).midY - window.safeAreaInsets.top
-            let expected: Range<CGFloat> = searchFocused ? 0..<50 : 55..<100
+            let expected: Range<CGFloat> = searchFocused ? 0..<50 : 100..<150
             guard expected.contains(y) else {
                 throw CheckError("Unexpected search field position on \(name), y=\(y)")
             }
