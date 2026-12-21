@@ -3,7 +3,7 @@ import SwiftUI
 private enum LibraryPage: Hashable { case folders, recent, settings, search }
 
 private extension View {
-    /// Search belongs to the bottom tab bar, never to these navigation stacks.
+    /// Only the Search page owns a search field.
     func libraryNavigation() -> some View {
         scrollEdgeEffectStyle(.soft, for: .top)
             .toolbar(removing: .search)
@@ -38,7 +38,6 @@ struct LibraryTabs: View {
     @EnvironmentObject var library: VideoLibrary
     @Environment(\.scenePhase) private var phase
     @State private var page: LibraryPage = .folders
-    @State private var returnPage: LibraryPage = .folders
     @State private var folderPath: [String] = []
     @State private var picking = false
     @State private var pickedFolder: URL?
@@ -67,8 +66,18 @@ struct LibraryTabs: View {
         }, remove: { removing = $0 })
     }
 
+    // A repeated selection has no value change for onChange to observe.
+    // Let the native search field drive title, cancel button and keyboard transitions.
+    private func select(_ destination: LibraryPage) {
+        if destination == .search && page == .search {
+            searchFocused = true
+        } else {
+            page = destination
+        }
+    }
+
     var body: some View {
-        TabView(selection: $page) {
+        TabView(selection: Binding(get: { page }, set: select)) {
             Tab("文件夹", systemImage: "folder", value: LibraryPage.folders) {
                 NavigationStack(path: $folderPath) {
                     FolderScreen(folderID: nil, actions: actions)
@@ -83,27 +92,21 @@ struct LibraryTabs: View {
             Tab("设置", systemImage: "gearshape", value: LibraryPage.settings) {
                 NavigationStack { SettingsView().libraryNavigation() }
             }
-            Tab(value: LibraryPage.search, role: .search) {
+            Tab("搜索", systemImage: "magnifyingglass", value: LibraryPage.search) {
                 NavigationStack {
-                    MovieSearch(query: query, order: order, actions: actions) {
-                        if page == .search { page = returnPage }
-                    }
-                    .toolbar(.hidden, for: .navigationBar)
+                    MovieSearch(query: query, order: order, actions: actions)
+                        .navigationTitle("搜索")
+                        .navigationBarTitleDisplayMode(.large)
+                        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
+                                    prompt: "搜索全部文件夹")
+                        .searchFocused($searchFocused)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                 }
-                // A TabView-wide field can also appear when pulling down other pages.
-                .searchable(text: $query, prompt: "搜索全部文件夹")
-                .searchFocused($searchFocused)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
             }
         }
-        // Keep the native field expansion. A tab-local search can collapse in
-        // place, so remember the actual origin, including the existing folder path.
-        .tabViewSearchActivation(.searchTabSelection)
-        .onChange(of: page) { previous, current in
-            if current == .search {
-                returnPage = previous
-            } else {
+        .onChange(of: page) { previous, _ in
+            if previous == .search {
                 searchFocused = false
                 query = ""
             }
@@ -114,7 +117,7 @@ struct LibraryTabs: View {
             case .details(let movie): details = movie
             case .recent: page = .recent
             case .settings: page = .settings
-            case .search: page = .search
+            case .search: select(.search)
             case .searchText(let text): query = text
             case .focusSearch(let focused): searchFocused = focused
             case .library: page = .folders
@@ -305,7 +308,6 @@ private struct MovieSearch: View {
     let query: String
     let order: LibraryOrder
     let actions: VideoActions
-    let onCancel: () -> Void
 
     var body: some View {
         let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -315,10 +317,7 @@ private struct MovieSearch: View {
         }
         .scrollEdgeEffectStyle(.soft, for: .top)
         .scrollDismissesKeyboard(.interactively)
-        // Keyboard dismissal only changes focus. End the tab session on cancellation.
-        .onChange(of: isSearching) { _, active in
-            if !active { onCancel() }
-        }
+        .toolbar(isSearching ? .hidden : .automatic, for: .tabBar)
         #if DEBUG && targetEnvironment(simulator)
         .onReceive(ProbeScreen.requests) { request in
             if case .cancelSearch = request { dismissSearch() }
