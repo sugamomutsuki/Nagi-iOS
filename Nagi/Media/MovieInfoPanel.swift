@@ -46,7 +46,6 @@ struct MovieInfoPanel: View {
                 details(rows, rowHeight: rowHeight, compact: wide)
                     .frame(width: width, height: height, alignment: .top)
                     .pressablePanel(cornerRadius: 32)
-                    .contentShape(RoundedRectangle(cornerRadius: 32, style: .continuous))
                     .simultaneousGesture(swipeToClose(wide: wide))
                     .padding(.horizontal, side)
                     .padding(.bottom, wide ? 0 : bottom)
@@ -88,7 +87,6 @@ struct MovieInfoPanel: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .panelControl()
                 .accessibilityLabel("关闭影片信息")
             }
             .padding(.leading, 22)
