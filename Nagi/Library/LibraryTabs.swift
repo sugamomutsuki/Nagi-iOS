@@ -267,6 +267,7 @@ private struct RecentsScreen: View {
             ForEach(movies) { movie in
                 VideoCell(movie: movie, grid: false, recent: true, actions: actions)
                     .listRowInsets(EdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16))
+                    .listRowSeparator(movie.id == movies.first?.id ? .hidden : .automatic, edges: .top)
                     .swipeActions {
                         Button("移除", systemImage: "trash", role: .destructive) { library.forget(movie) }
                     }
