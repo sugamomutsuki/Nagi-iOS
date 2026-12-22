@@ -486,8 +486,14 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         try await Task.sleep(for: .seconds(1))
         try await capture(.details(one), name: "information")
         ProbeScreen.requests.send(.details(nil))
+        // Capture the first separator with two rows and again after removing the newest.
+        for film in films { library.record(film, position: 2, duration: 8, finished: false) }
+        guard library.recent.count == 2, let newest = library.recent.first else {
+            throw CheckError("Expected two rows in Recents")
+        }
         try await capture(.recent, name: "recent")
         try checkNavigation("recent")
+        library.forget(newest)
         try await capture(.settings, name: "settings")
         try checkNavigation("settings")
         try await capture(.search, name: "search")
@@ -511,6 +517,10 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         try checkNavigation("after-search", searchFocused: false)
         try await capture(.recent, name: "recent-return")
         try checkNavigation("recent-return")
+        guard library.recent.count == 1, let remaining = library.recent.first, remaining.id != newest.id else {
+            throw CheckError("Removing the newest movie did not promote the remaining row")
+        }
+        library.forget(remaining)
         try await capture(.library, name: "library-return")
         try checkNavigation("library-return")
         library.record(one, position: 1.25, duration: 8, finished: false)
