@@ -30,17 +30,16 @@ enum SubtitleFiles {
     }
 
     private static func isDirectory(_ url: URL) -> Bool {
-        let flags = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        return flags?.isDirectory == true && flags?.isSymbolicLink == false
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return attributes?[.type] as? FileAttributeType == .typeDirectory
     }
 
     private static func copy(at url: URL) -> Copy? {
         guard formats.contains(url.pathExtension.lowercased()),
-              let info = try? url.resourceValues(forKeys: [
-                  .isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey
-              ]), info.isRegularFile == true, info.isSymbolicLink == false,
-              let date = info.contentModificationDate, let size = info.fileSize else { return nil }
-        return Copy(url: url, date: date, size: size)
+              let info = try? FileManager.default.attributesOfItem(atPath: url.path),
+              info[.type] as? FileAttributeType == .typeRegular,
+              let date = info[.modificationDate] as? Date, let size = info[.size] as? NSNumber else { return nil }
+        return Copy(url: url, date: date, size: size.intValue)
     }
 
     // A missing film may have been temporarily moved. Only offer individual
@@ -48,8 +47,9 @@ enum SubtitleFiles {
     static func unmatched(for movies: [Movie], in base: URL = root) async throws -> [Copy] {
         guard isDirectory(base) else { return [] }
         let manager = FileManager.default
-        let folders = try manager.contentsOfDirectory(at: base, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
-        var remaining = Set(folders.map(\.lastPathComponent))
+        var remaining = Set(try manager.contentsOfDirectory(atPath: base.path).filter {
+            $0.count == 64 && $0.allSatisfy(\.isHexDigit)
+        })
         for movie in movies {
             if remaining.isEmpty { return [] }
             try Task.checkCancellation()
@@ -58,12 +58,14 @@ enum SubtitleFiles {
             for legacy in movie.migratableSubtitleIDs { remaining.remove(digest(legacy)) }
         }
         var copies: [Copy] = []
-        for directory in folders where remaining.contains(directory.lastPathComponent) {
+        for key in remaining {
             try Task.checkCancellation()
-            let key = directory.lastPathComponent
-            guard key.count == 64, key.allSatisfy(\.isHexDigit), isDirectory(directory) else { continue }
-            let files = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
-            copies += files.compactMap { copy(at: $0) }
+            let directory = base.appendingPathComponent(key, isDirectory: true)
+            guard isDirectory(directory) else { continue }
+            for name in try manager.contentsOfDirectory(atPath: directory.path) where !name.hasPrefix(".") {
+                let url = directory.appendingPathComponent(name, isDirectory: false)
+                if let item = copy(at: url) { copies.append(item) }
+            }
         }
         return copies.sorted { $0.date > $1.date }
     }

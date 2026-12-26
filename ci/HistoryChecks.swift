@@ -113,7 +113,8 @@ struct HistoryChecks {
         let linkedFolder = base.appendingPathComponent(SubtitleFiles.digest("link"))
         try manager.createSymbolicLink(at: linkedFolder, withDestinationURL: root)
         let result = try await SubtitleFiles.unmatched(for: [replaced], in: base)
-        precondition(result.count == 1 && result[0].url == stale)
+        precondition(result.count == 1, "Expected one stale copy, found \(result.map { $0.url.path })")
+        precondition(result[0].url == stale, "Wrong subtitle copy: \(result[0].url) vs \(stale)")
         for invalid in [live, original, alias, linkedFolder.appendingPathComponent("source.srt")] {
             let key = invalid == live ? old : invalid.deletingLastPathComponent().lastPathComponent
             do {
