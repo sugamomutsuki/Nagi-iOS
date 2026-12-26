@@ -62,6 +62,7 @@ struct PlayerScreen: View {
         .environment(\.colorScheme, .dark)
         .onAppear {
             session.start(waitForPresentation: true)
+            session.updateScenePhase(phase)
         }
         .onChange(of: presented) { _, visible in
             if visible {
@@ -93,19 +94,15 @@ struct PlayerScreen: View {
         }
         #endif
         .onChange(of: phase) { _, now in
-            if now == .inactive {
-                session.finishScrubIfNeeded()
-                session.hold(false)
-                swipe = nil
-            }
-            if now == .background { session.background() }
-            if now == .active { session.foreground() }
+            if now != .active { swipe = nil }
+            session.updateScenePhase(now)
+            if now == .active && !session.playing { controls = true }
         }
         .onChange(of: session.errorText) { _, error in
             if error != nil { popup = nil; showControls() }
         }
         .onChange(of: session.playing) { _, now in
-            if !now && jump == nil { controls = true }
+            if !now && phase == .active && jump == nil { controls = true }
         }
         .onChange(of: session.ready) { _, ready in
             swipe = nil

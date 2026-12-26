@@ -36,7 +36,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
     private var savedAt = -1.0
     private var canRecordPosition = false
     private var sessionActive = false
-    private var inBackground = false
+    private var sceneIsActive = true
     private var resumeOutputs: Set<String>?
     private var messageTimer: Task<Void, Never>?
 
@@ -207,7 +207,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
     }
 
     private func applyRate() {
-        guard sessionActive, !waitingForPresentation, !inBackground, ready, !scrubbing, seekWorker == nil, playing else { return }
+        guard sessionActive, !waitingForPresentation, sceneIsActive, ready, !scrubbing, seekWorker == nil, playing else { return }
         let expected = resumeOutputs
         do {
             try AVAudioSession.sharedInstance().setActive(true)
@@ -215,7 +215,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
             if expected != nil { pause(); return }
         }
         // A pending load/seek or activating the audio session can change the route
-        // after foreground(). Verify again immediately before automatic playback.
+        // after the scene becomes active. Check again just before playback.
         guard playing else { return }
         if let expected {
             guard expected == outputIDs else { pause(); return }
@@ -241,7 +241,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
     }
 
     func toggle() {
-        guard ready, !inBackground else { return }
+        guard ready, sceneIsActive else { return }
         if playing { pause(); return }
         playing = true
         if finished || position >= duration {
@@ -364,19 +364,22 @@ final class PlaybackSession: ObservableObject, Identifiable {
         if scrubbing { scrub(to: position / max(duration, 0.001), ended: true) }
     }
 
-    func background() {
-        guard sessionActive, !inBackground else { return }
-        inBackground = true
-        resumeOutputs = playing && !finished ? outputIDs : nil
-        finishScrubIfNeeded()
-        suspendPlayback()
-    }
+    func updateScenePhase(_ phase: ScenePhase) {
+        // Control Center and Notification Center can leave the scene inactive
+        // without backgrounding it. Treat both phases as one continuous pause.
+        let active = phase == .active
+        guard sessionActive, active != sceneIsActive else { return }
+        sceneIsActive = active
+        if !active {
+            // Keep the original route if a previous resume is still waiting on a seek.
+            resumeOutputs = playing && !finished ? (resumeOutputs ?? outputIDs) : nil
+            finishScrubIfNeeded()
+            suspendPlayback()
+            return
+        }
 
-    func foreground() {
-        guard inBackground else { return }
-        inBackground = false
         // Route notifications may be missed while the process is suspended.
-        guard sessionActive, !finished, errorText == nil, let expected = resumeOutputs,
+        guard !finished, errorText == nil, let expected = resumeOutputs,
               !expected.isEmpty, expected == outputIDs else { resumeOutputs = nil; return }
         playing = true
         applyRate()
@@ -385,7 +388,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
     func stop() {
         guard sessionActive else { return }
         sessionActive = false
-        inBackground = false
+        sceneIsActive = true
         pause()
         ready = false
         loader?.cancel()
