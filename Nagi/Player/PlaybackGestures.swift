@@ -1,5 +1,64 @@
 import SwiftUI
 import UIKit
+import Combine
+
+/// One override per player, including across rotations and continuous playback.
+@MainActor
+final class PlaybackBrightness: ObservableObject {
+    @Published private(set) var percent: Int?
+    private var adjustment: (screen: UIScreen, original: CGFloat, applied: CGFloat)?
+    private var dragLevel: CGFloat?
+    private var hideTask: Task<Void, Never>?
+
+    // Respect later changes made outside the player, e.g. in Control Center.
+    private var stillApplied: Bool {
+        guard let adjustment else { return false }
+        return abs(adjustment.screen.brightness - adjustment.applied) < 0.005
+    }
+
+    func begin(on screen: UIScreen) {
+        hideTask?.cancel()
+        if let adjustment, adjustment.screen !== screen { restore() }
+        let level = screen.brightness
+        if !stillApplied { adjustment = (screen, level, level) }
+        dragLevel = level
+    }
+
+    func move(by delta: CGFloat) {
+        guard let dragLevel, let adjustment else { return }
+        let level = min(1, max(0, dragLevel + delta))
+        if level != dragLevel {
+            adjustment.screen.brightness = level
+            self.adjustment?.applied = level
+            self.dragLevel = level
+        }
+        let value = Int((level * 100).rounded())
+        if percent != value { percent = value }
+    }
+
+    func end() {
+        guard dragLevel != nil else { return }
+        dragLevel = nil
+        hideTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(650)) } catch { return }
+            self?.percent = nil
+        }
+    }
+
+    func cancel() {
+        hideTask?.cancel()
+        dragLevel = nil
+        if percent != nil { percent = nil }
+    }
+
+    func restore() {
+        cancel()
+        if let adjustment, stillApplied, adjustment.original != adjustment.applied {
+            adjustment.screen.brightness = adjustment.original
+        }
+        adjustment = nil
+    }
+}
 
 /// Lives behind the controls, so touches on buttons or the timeline never seek twice.
 struct PlaybackGestures: UIViewRepresentable {
@@ -7,6 +66,7 @@ struct PlaybackGestures: UIViewRepresentable {
     let doubleTap: (Int) -> Bool
     let drag: (CGFloat, Bool) -> Void
     let hold: (Bool) -> Void
+    let brightness: PlaybackBrightness?
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -34,6 +94,8 @@ struct PlaybackGestures: UIViewRepresentable {
         private let pan = UIPanGestureRecognizer()
         private let press = UILongPressGestureRecognizer()
         private var recentSkip: (direction: Int, time: TimeInterval)?
+        private var beganOnLeft = false
+        private var brightnessPan: PlaybackBrightness?
         private var dragging: CGFloat?
         private var holding = false
 
@@ -63,6 +125,9 @@ struct PlaybackGestures: UIViewRepresentable {
         }
 
         func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            if gesture === pan, let view = pan.view {
+                beganOnLeft = touch.location(in: view).x < view.bounds.midX
+            }
             guard gesture is UITapGestureRecognizer, let view = gesture.view else { return true }
             // After a successful edge double-tap, each additional tap on that side
             // should act immediately without waiting for a second tap to fail.
@@ -83,7 +148,13 @@ struct PlaybackGestures: UIViewRepresentable {
             // axes, including when the scene declines a landscape request.
             let travel = pan.translation(in: pan.view)
             let delta = travel == .zero ? pan.velocity(in: pan.view) : travel
-            return abs(delta.x) > abs(delta.y) * 1.2
+            // Choose once. Crossing the midpoint or turning must never switch actions.
+            brightnessPan = nil
+            if abs(delta.x) > abs(delta.y) * 1.2 { return true }
+            guard beganOnLeft, abs(delta.y) > abs(delta.x) * 1.2,
+                  let brightness = actions.brightness else { return false }
+            brightnessPan = brightness
+            return true
         }
 
         @objc private func tapped(_ gesture: UITapGestureRecognizer) {
@@ -101,6 +172,25 @@ struct PlaybackGestures: UIViewRepresentable {
         }
 
         @objc private func panned(_ gesture: UIPanGestureRecognizer) {
+            if let brightnessPan {
+                switch gesture.state {
+                case .began, .changed, .ended:
+                    guard let view = gesture.view else { return }
+                    if gesture.state == .began {
+                        recentSkip = nil
+                        guard let screen = view.window?.windowScene?.screen else { return }
+                        brightnessPan.begin(on: screen)
+                    }
+                    // Incremental travel lets the finger reverse immediately at either limit.
+                    let dy = gesture.translation(in: view).y
+                    gesture.setTranslation(.zero, in: view)
+                    brightnessPan.move(by: -dy / max(1, view.bounds.height * 0.65))
+                    if gesture.state == .ended { finishInteraction() }
+                case .cancelled, .failed: finishInteraction()
+                default: break
+                }
+                return
+            }
             switch gesture.state {
             case .began, .changed:
                 recentSkip = nil
@@ -130,6 +220,8 @@ struct PlaybackGestures: UIViewRepresentable {
 
         func finishInteraction() {
             recentSkip = nil
+            brightnessPan?.end()
+            brightnessPan = nil
             if let x = dragging {
                 dragging = nil
                 actions.drag(x, true)

@@ -6,6 +6,7 @@ enum NagiKeys {
     static let sort = "library.sort"
     static let ascending = "library.ascending"
     static let ambient = "player.ambient"
+    static let brightnessGesture = "player.brightnessGesture"
     static let resume = "player.resume"
     static let holdRate = "player.holdRate"
     static let controlHideDelay = "player.controlHideDelay"
@@ -57,6 +58,7 @@ struct NagiApp: App {
             NagiKeys.mode: EndMode.stop.rawValue, NagiKeys.orientation: "auto",
             NagiKeys.grid: true, NagiKeys.sort: "name", NagiKeys.ascending: true,
             NagiKeys.haptics: true, NagiKeys.remaining: true,
+            NagiKeys.brightnessGesture: true,
             NagiKeys.controlHideDelay: ControlHideDelay.defaultValue.rawValue
         ])
     }
@@ -117,6 +119,7 @@ struct SettingsView: View {
     @AppStorage(NagiKeys.sort) private var sort = "name"
     @AppStorage(NagiKeys.ascending) private var ascending = true
     @AppStorage(NagiKeys.ambient) private var ambient = true
+    @AppStorage(NagiKeys.brightnessGesture) private var brightnessGesture = true
     @AppStorage(NagiKeys.haptics) private var haptics = true
     @AppStorage(NagiKeys.resume) private var resume = true
     @AppStorage(NagiKeys.holdRate) private var holdRate = 2.0
@@ -129,6 +132,7 @@ struct SettingsView: View {
             Section {
                 Toggle(isOn: $resume) { Label("自动续播", systemImage: "play.circle") }
                 Toggle(isOn: $ambient) { Label("氛围模式", systemImage: "light.max") }
+                Toggle(isOn: $brightnessGesture) { Label("滑动调节亮度", systemImage: "sun.max") }
                 Toggle(isOn: $haptics) { Label("播放触觉反馈", systemImage: "waveform") }
                 Picker(selection: feedback.choice($mode)) {
                     ForEach(EndMode.allCases, id: \.self) { Text($0.title).tag($0) }
@@ -146,6 +150,9 @@ struct SettingsView: View {
                 } label: { Label("控件自动隐藏", systemImage: "timer") }
             } header: { Text("播放") } footer: {
                 Text("左右滑动预览，双击两侧跳转 10 秒，双击中间播放或暂停。长按画面可临时切换倍速。")
+                if brightnessGesture {
+                    Text("在画面左半侧上滑调亮，下滑调暗。退出播放器时恢复原亮度。")
+                }
             }
             Section("文件夹") {
                 Picker("显示方式", selection: $grid) {

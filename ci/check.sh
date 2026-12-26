@@ -1,6 +1,13 @@
 #!/bin/bash
 set -Eeuo pipefail
 cd "$(dirname "$0")/.."
+
+# Device-only push. Keep manual and ordinary builds on the full check path.
+if [[ "${GITHUB_EVENT_NAME:-}" == push && "$(git log -1 --format=%s)" == *"[skip simulator]"* ]]; then
+  echo "Skipping simulator checks for this device-only build."
+  exit 0
+fi
+
 mkdir -p checks
 tmp=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/nagi-simulator.XXXXXXXX")
 udid=""

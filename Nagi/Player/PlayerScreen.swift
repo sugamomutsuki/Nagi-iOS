@@ -14,6 +14,8 @@ struct PlayerScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @AppStorage(NagiKeys.ambient) private var ambient = true
+    @AppStorage(NagiKeys.brightnessGesture) private var brightnessGesture = true
+    @StateObject private var brightness = PlaybackBrightness()
     @AppStorage(NagiKeys.mode) private var mode: EndMode = .stop
     @AppStorage(NagiKeys.controlHideDelay) private var controlHideDelay: ControlHideDelay = .defaultValue
     @State private var controls = true
@@ -77,7 +79,10 @@ struct PlayerScreen: View {
             controls = false
         }
         .onDisappear {
-            if !subtitles.isPickingFile { session.stop() }
+            if !subtitles.isPickingFile {
+                brightness.restore()
+                session.stop()
+            }
         }
         #if DEBUG && targetEnvironment(simulator)
         .onReceive(ProbeScreen.requests) { request in
@@ -94,7 +99,11 @@ struct PlayerScreen: View {
         }
         #endif
         .onChange(of: phase) { _, now in
-            if now != .active { swipe = nil }
+            if now != .active {
+                swipe = nil
+                brightness.cancel()
+            }
+            if now == .background { brightness.restore() }
             session.updateScenePhase(now)
             if now == .active && !session.playing { controls = true }
         }
@@ -107,8 +116,12 @@ struct PlayerScreen: View {
         .onChange(of: session.ready) { _, ready in
             swipe = nil
             jump = nil
+            brightness.cancel()
             if !ready { popup = nil }
             showControls()
+        }
+        .onChange(of: brightnessGesture) { _, enabled in
+            if !enabled { brightness.restore() }
         }
         .onChange(of: session.scrubbing) { _, active in
             if !active { swipe = nil }
@@ -122,6 +135,7 @@ struct PlayerScreen: View {
     private func dismiss() {
         guard !closing else { return }
         closing = true
+        brightness.restore()
         session.pause() // Keep the last decoded frame attached until the return completes.
     }
 
@@ -131,6 +145,8 @@ struct PlayerScreen: View {
         let top: CGFloat = wide ? max(24, insets.top) : max(52, insets.top) + 4
         let bottom: CGFloat = wide ? max(24, insets.bottom) : max(35, insets.bottom + 6)
         let showBar = chrome || session.scrubbing
+        let canAdjustBrightness = brightnessGesture && session.ready && phase == .active
+            && !session.scrubbing && !session.holding && !closing && popup == nil
         let dimming: Double = popup == nil ? (chrome ? 0.19 : 0) : (popup == .info ? 0.19 : 0.22)
         return ZStack {
             PlaybackSurface(player: session.player, ambient: ambient, hasFrame: $hasFrame)
@@ -150,7 +166,7 @@ struct PlayerScreen: View {
                 .allowsHitTesting(false)
             PlaybackGestures(singleTap: tapMovie, doubleTap: doubleTap, drag: { dx, done in
                 pan(dx, width: size.width, ended: done)
-            }, hold: changeHold)
+            }, hold: changeHold, brightness: canAdjustBrightness ? brightness : nil)
             .allowsHitTesting(popup == nil)
             .accessibilityHidden(true)
 
@@ -215,17 +231,32 @@ struct PlayerScreen: View {
                 Label(rateText(session.speed), systemImage: "forward.fill")
                     .font(.subheadline.bold()).padding(.horizontal, 19).padding(.vertical, 11)
                     .glassEffect(.regular, in: .capsule)
-            } else if let message = session.message {
-                Text(message).font(.callout).multilineTextAlignment(.center)
-                    .padding(.vertical, 10).padding(.horizontal, 16)
-                    .glassEffect(.regular, in: .capsule)
-                    .frame(maxWidth: wide ? 320 : 280)
-                    .padding(.top, wide ? 0 : 55)
+            } else if brightness.percent != nil || session.message != nil {
+                Group {
+                    if let percent = brightness.percent {
+                        HStack(spacing: 7) {
+                            Image(systemName: "sun.max.fill")
+                            Text("100%").hidden().overlay { Text("\(percent)%") }
+                        }
+                        .monospacedDigit()
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("亮度 \(percent)%")
+                    } else if let message = session.message {
+                        Text(message).multilineTextAlignment(.center)
+                    }
+                }
+                .font(.callout)
+                .padding(.vertical, 10).padding(.horizontal, 16)
+                .glassEffect(.regular, in: .capsule)
+                .frame(maxWidth: wide ? 320 : 280)
+                .padding(.top, wide ? 0 : 55)
+                .transition(.opacity)
             }
             Spacer()
         }
         .padding(.top, top + 3)
         .animation(motion, value: session.holding)
+        .animation(motion, value: brightness.percent != nil)
         .allowsHitTesting(false)
     }
 
