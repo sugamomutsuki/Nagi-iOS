@@ -159,6 +159,7 @@ struct SubtitlePanel: View {
     let haptics: PlaybackHaptics
     let close: () -> Void
     @State private var page: Page = .tracks
+    @State private var removing: SubtitleController.Track?
     @Environment(\.accessibilityReduceMotion) private var reduced
 
     private enum Page: String {
@@ -210,6 +211,15 @@ struct SubtitlePanel: View {
             do { controller.importFile(try result.get()) }
             catch { controller.errorText = error.localizedDescription }
         }
+        .alert("移除字幕副本？", isPresented: Binding(
+            get: { removing != nil },
+            set: { if !$0 { removing = nil } }
+        ), presenting: removing) { track in
+            Button("移除", role: .destructive) { controller.removeImport(track) }
+            Button("取消", role: .cancel) {}
+        } message: { track in
+            Text("仅移除 Nagi 中的「\(track.url?.lastPathComponent ?? track.title)」副本，原文件会保留。")
+        }
     }
 
     private func navigate(_ to: Page) {
@@ -233,6 +243,11 @@ struct SubtitlePanel: View {
                     navigate(.tracks)
                 } else if controller.primary != track.id {
                     controller.select(track.id)
+                }
+            }
+            .contextMenu {
+                if track.isImported {
+                    Button("移除字幕副本", systemImage: "trash", role: .destructive) { removing = track }
                 }
             }
         }

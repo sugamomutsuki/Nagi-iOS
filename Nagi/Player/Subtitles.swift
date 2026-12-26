@@ -56,6 +56,22 @@ private enum SubtitleFiles {
             .appendingPathComponent(key, isDirectory: true)
     }
 
+    static func removeImport(_ url: URL, key: String) throws {
+        // A missing movie can be on a disconnected mount. Only ever remove
+        // the individual copy the user chose in the current movie's folder.
+        let directory = folder(key)
+        let copy = directory.appendingPathComponent(url.lastPathComponent)
+        guard !key.isEmpty, copy.standardizedFileURL == url.standardizedFileURL,
+              formats.contains(copy.pathExtension.lowercased()) else { throw Failure.format }
+        for parent in [directory.deletingLastPathComponent(), directory] {
+            let flags = try parent.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard flags.isDirectory == true, flags.isSymbolicLink == false else { throw Failure.format }
+        }
+        let flags = try copy.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard flags.isRegularFile == true, flags.isSymbolicLink == false else { throw Failure.format }
+        try FileManager.default.removeItem(at: copy)
+    }
+
     // Strip only subtitle qualifiers. A longer sibling movie name takes precedence,
     // even when its final component could itself be a language (e.g. Movie.en.mp4).
     private static func matches(_ base: String, stem: String, titles: Set<String>) -> Bool {
@@ -138,7 +154,7 @@ private enum SubtitleFiles {
             }
             let info = try destination.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
             if info.isRegularFile == true, info.isSymbolicLink != true, info.fileSize == data.count,
-               try Data(contentsOf: destination) == data {
+               try SubtitleScript.readData(from: destination) == data {
                 return File(url: destination, imported: true)
             }
             index += 1
@@ -158,9 +174,9 @@ private enum SubtitleFiles {
             for source in contents.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
                 let info = try source.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
                 guard info.isRegularFile == true, info.isSymbolicLink != true,
-                      (info.fileSize ?? 0) <= 16 * 1024 * 1024, formats.contains(source.pathExtension.lowercased())
+                      (info.fileSize ?? 0) <= SubtitleScript.byteLimit, formats.contains(source.pathExtension.lowercased())
                 else { throw Failure.format }
-                let stored = try store(Data(contentsOf: source), named: source, for: key)
+                let stored = try store(SubtitleScript.readData(from: source), named: source, for: key)
                 renamed[File(url: source, imported: true).id] = stored.id
             }
         }
@@ -188,8 +204,8 @@ private enum SubtitleFiles {
             result = Result {
                 let metadata = try actual.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
                 guard metadata.isRegularFile == true, metadata.isSymbolicLink != true else { throw Failure.format }
-                guard (metadata.fileSize ?? 0) <= 16 * 1024 * 1024 else { throw Failure.large }
-                return try Data(contentsOf: actual)
+                guard (metadata.fileSize ?? 0) <= SubtitleScript.byteLimit else { throw Failure.large }
+                return try SubtitleScript.readData(from: actual)
             }
         }
         if let error { throw error }
@@ -222,6 +238,7 @@ final class SubtitleController: NSObject, ObservableObject {
         let detail: String
         let url: URL?
         let native: AVMediaSelectionOption?
+        var isImported: Bool { id.hasPrefix("import/") }
 
         fileprivate init(_ file: SubtitleFiles.File, movie: Movie) {
             id = file.id
@@ -343,6 +360,30 @@ final class SubtitleController: NSObject, ObservableObject {
                 self?.loading = false
                 self?.errorText = error.localizedDescription
             }
+        }
+    }
+
+    func removeImport(_ track: Track) {
+        guard !loading, movie != nil, track.isImported, let url = track.url,
+              tracks.contains(where: { $0.id == track.id && $0.url == url }) else { return }
+        do {
+            try SubtitleFiles.removeImport(url, key: key)
+        } catch {
+            errorText = "无法移除字幕副本，请重试。"
+            return
+        }
+        errorText = nil
+        tracks.removeAll { $0.id == track.id }
+        scripts.removeValue(forKey: track.id)
+        if primary == track.id {
+            select(secondary ?? "")
+        } else if secondary == track.id {
+            select(primary)
+        } else if let data = UserDefaults.standard.data(forKey: preferenceKey),
+                  let stored = try? JSONDecoder().decode(SubtitlePreference.self, from: data),
+                  stored.primary == track.id || stored.secondary == track.id {
+            // A failed load can leave the old preference while the track is off.
+            save()
         }
     }
 
@@ -519,6 +560,15 @@ func checkSubtitles(_ controller: SubtitleController, item: AVPlayerItem, movie:
     controller.attach(to: item, movie: alias)
     try await settle()
     guard controller.snapshot(at: 2)?.text == "B\nA", controller.delay == 0.5 else { throw Failure.imported }
+    guard let selected = controller.tracks.first(where: { $0.id == controller.primary }) else { throw Failure.imported }
+    controller.removeImport(japaneseTrack)
+    controller.removeImport(selected)
+    guard controller.snapshot(at: 2)?.text == "A", controller.secondary == nil,
+          manager.fileExists(atPath: japanese.path) else { throw Failure.imported }
+    controller.attach(to: item, movie: movie)
+    try await settle()
+    guard !controller.tracks.contains(where: { $0.id == selected.id }),
+          controller.snapshot(at: 2)?.text == "A", controller.secondary == nil else { throw Failure.persisted }
 
     // A previous release identified imports by path alone. Until the library
     // validates the old history, neither these copies nor the old delay can apply.

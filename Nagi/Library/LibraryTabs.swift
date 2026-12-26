@@ -40,6 +40,7 @@ struct LibraryTabs: View {
     @State private var page: LibraryPage = .folders
     @State private var folderPath: [String] = []
     @State private var picking = false
+    @State private var needsForegroundRefresh = false
     @State private var pickedFolder: URL?
     @State private var replaceID: String?
     @State private var removing: LibraryFolder?
@@ -48,6 +49,7 @@ struct LibraryTabs: View {
     @FocusState private var searchFocused: Bool
     @AppStorage(NagiKeys.sort) private var sort = "name"
     @AppStorage(NagiKeys.ascending) private var ascending = true
+    let playerPresented: Bool
     let play: (Movie, [Movie], MovieSource) -> Void
 
     private var order: LibraryOrder { .init(key: sort, ascending: ascending) }
@@ -125,12 +127,20 @@ struct LibraryTabs: View {
         }
         #endif
         .task { library.start() }
-        .onChange(of: phase) { previous, next in
-            if next == .active && previous != .active && !picking { library.refresh() }
+        .onChange(of: phase) { _, next in
+            // Control Center makes the scene inactive without backgrounding it.
+            if next == .background { needsForegroundRefresh = true }
+        }
+        .onChange(of: needsForegroundRefresh && phase == .active && !playerPresented && !picking && pickedFolder == nil) { _, due in
+            if due {
+                needsForegroundRefresh = false
+                library.refresh()
+            }
         }
         .sheet(isPresented: $picking, onDismiss: {
             // Complete dismissal before presenting any access or duplicate alerts.
             if let pickedFolder {
+                needsForegroundRefresh = false // mount performs a full refresh
                 library.mount([pickedFolder], replacing: replaceID)
             }
             pickedFolder = nil

@@ -167,7 +167,7 @@ final class MovieCanvas: UIView {
             return
         }
         guard output == nil else { return }
-        let tap = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
+        let tap = AVPlayerItemVideoOutput(pixelBufferAttributes: CVPixelBufferAttributes())
         tap.suppressesPlayerRendering = false
         item.add(tap)
         output = tap

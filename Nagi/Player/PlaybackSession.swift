@@ -32,9 +32,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
     private var observers: [NSObjectProtocol] = []
     private var loader: Task<Void, Never>?
     private var seekWorker: Task<Void, Never>?
-    private var pendingSeek: (seconds: Double, exact: Bool)?
-    private var savedAt = -1.0
-    private var canRecordPosition = false
+    private var progress = PlaybackProgress()
     private var sessionActive = false
     private var sceneIsActive = true
     private var resumeOutputs: Set<String>?
@@ -112,11 +110,10 @@ final class PlaybackSession: ObservableObject, Identifiable {
                 self.fail("播放中断。请检查视频文件是否完整。")
             }
         })
-        observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: audio, queue: .main) { [weak self] note in
-            let value = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-            if value == AVAudioSession.InterruptionType.began.rawValue {
-                MainActor.assumeIsolated { self?.pause() }
-            }
+        // A real audio interruption cancels any pending scene-based resume.
+        // We remove this observer before deactivating the session ourselves.
+        observers.append(center.addObserver(forName: AVAudioSession.didBecomeInactiveNotification, object: audio, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pause() }
         })
         observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: audio, queue: .main) { [weak self] note in
             let value = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
@@ -135,7 +132,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
         statusToken = nil
         seekWorker?.cancel()
         seekWorker = nil
-        pendingSeek = nil
+        progress = PlaybackProgress()
         player.pause()
         subtitles.detach()
         player.replaceCurrentItem(with: nil)
@@ -144,8 +141,6 @@ final class PlaybackSession: ObservableObject, Identifiable {
         metadata = MovieMetadata()
         position = 0
         duration = 0
-        savedAt = -1
-        canRecordPosition = false
         finished = false
         ready = false
         holding = false
@@ -174,7 +169,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
                     } else if item.status == .readyToPlay && !self.ready {
                         self.ready = true
                         if resume > 0 && resume < self.duration {
-                            self.seek(resume, exact: true)
+                            self.seek(resume, kind: .automatic)
                         } else {
                             self.applyRate()
                         }
@@ -187,10 +182,11 @@ final class PlaybackSession: ObservableObject, Identifiable {
     }
 
     private func fail(_ text: String) {
+        persist()
         ready = false
         seekWorker?.cancel()
         seekWorker = nil
-        pendingSeek = nil
+        progress.pending = nil
         scrubbing = false
         pause()
         errorText = text
@@ -200,10 +196,13 @@ final class PlaybackSession: ObservableObject, Identifiable {
         guard ready, !scrubbing, seekWorker == nil, !finished else { return }
         let now = player.currentTime().seconds
         guard now.isFinite else { return }
-        // Item readiness and automatic seeks alone must not overwrite an old bookmark.
-        if playing && now > position && player.timeControlStatus == .playing { canRecordPosition = true }
+        let previous = position
         position = min(duration, max(0, now))
-        if savedAt < 0 || abs(savedAt - position) >= 3 { persist() }
+        // A paused clock can still point at an intermediate preview after a failed seek.
+        if playing, position > previous, player.timeControlStatus == .playing {
+            progress.confirm(position)
+            persist(periodic: true)
+        }
     }
 
     private func applyRate() {
@@ -235,8 +234,8 @@ final class PlaybackSession: ObservableObject, Identifiable {
         holding = false
         player.pause()
         UIApplication.shared.isIdleTimerDisabled = false
-        // Closing or leaving the app may precede the seek completion callback.
-        if ready && !scrubbing && position >= duration { finished = true }
+        if ready, !scrubbing, seekWorker == nil, position >= duration,
+           progress.confirmed == duration { finished = true }
         persist()
     }
 
@@ -244,9 +243,8 @@ final class PlaybackSession: ObservableObject, Identifiable {
         guard ready, sceneIsActive else { return }
         if playing { pause(); return }
         playing = true
-        if finished || position >= duration {
-            canRecordPosition = false
-            seek(0, exact: true)
+        if seekWorker == nil, !scrubbing, finished || position >= duration {
+            seek(0, kind: .automatic)
         } else {
             applyRate()
         }
@@ -277,8 +275,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
         guard ready, !scrubbing, seconds.isFinite else { return }
         let target = min(duration, max(0, position + seconds))
         guard target != position else { return }
-        canRecordPosition = true
-        seek(target, exact: true)
+        seek(target, kind: .manual)
     }
 
     func scrub(to fraction: Double, ended: Bool) {
@@ -289,37 +286,39 @@ final class PlaybackSession: ObservableObject, Identifiable {
             holding = false
         }
         scrubbing = !ended
-        if ended { canRecordPosition = true }
-        seek(fraction * duration, exact: ended)
+        seek(fraction * duration, kind: ended ? .manual : .preview)
     }
 
     // One in-flight decode. While the thumb moves, keep only the most recent target.
     // On release the final seek uses zero tolerance and restores the prior play state.
-    private func seek(_ seconds: Double, exact: Bool) {
+    private func seek(_ seconds: Double, kind: PlaybackProgress.Kind) {
         guard ready, let item = player.currentItem else { return }
         position = min(max(seconds, 0), duration)
         finished = false
-        pendingSeek = (position, exact)
+        progress.pending = .init(seconds: position, kind: kind)
         guard seekWorker == nil else { return }
         player.pause()
         seekWorker = Task { [weak self] in
             guard let self, !Task.isCancelled, item === self.player.currentItem else { return }
-            while let job = self.pendingSeek {
-                self.pendingSeek = nil
-                let tolerance = job.exact ? CMTime.zero : CMTime(seconds: 0.12, preferredTimescale: 600)
+            while let job = self.progress.pending {
+                self.progress.pending = nil
+                let tolerance = job.kind == .preview ? CMTime(seconds: 0.12, preferredTimescale: 600) : CMTime.zero
                 let target = CMTime(seconds: job.seconds, preferredTimescale: 60_000)
                 let completed = await self.player.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance)
                 guard !Task.isCancelled, item === self.player.currentItem else { return }
-                if !completed && self.pendingSeek == nil {
+                switch self.progress.resolve(job, completed: completed) {
+                case .superseded: continue
+                case .preview:
                     self.seekWorker = nil
-                    if job.exact {
-                        let now = self.player.currentTime().seconds
-                        if now.isFinite { self.position = min(self.duration, max(0, now)) }
-                        self.canRecordPosition = false
-                        self.pause()
-                        self.toast("未能跳转到指定进度，请重试。")
-                    }
                     return
+                case .failed:
+                    self.seekWorker = nil
+                    let now = self.player.currentTime().seconds
+                    self.position = now.isFinite ? min(self.duration, max(0, now)) : (self.progress.confirmed ?? 0)
+                    self.pause()
+                    self.toast("未能跳转到指定进度，请重试。")
+                    return
+                case .success: break
                 }
             }
             self.seekWorker = nil
@@ -338,6 +337,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
     private func didReachEnd() {
         guard !finished, ready else { return }
         position = duration
+        progress.confirm(duration)
         finished = true
         holding = false
         pause()
@@ -345,8 +345,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
         case .stop: break
         case .repeatOne:
             playing = true
-            canRecordPosition = false
-            seek(0, exact: true)
+            seek(0, kind: .automatic)
         case .next:
             if let i = queue.firstIndex(where: { $0.id == movie.id }), i + 1 < queue.count {
                 open(queue[i + 1])
@@ -354,10 +353,9 @@ final class PlaybackSession: ObservableObject, Identifiable {
         }
     }
 
-    func persist() {
-        guard ready, !scrubbing, finished || canRecordPosition else { return }
-        savedAt = position
-        library.record(movie, position: position, duration: duration, finished: finished)
+    private func persist(periodic: Bool = false) {
+        guard ready, let time = progress.checkpoint(periodic: periodic) else { return }
+        library.record(movie, position: time, duration: duration, finished: time >= duration)
     }
 
     func finishScrubIfNeeded() {
@@ -394,7 +392,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
         loader?.cancel()
         seekWorker?.cancel()
         seekWorker = nil
-        pendingSeek = nil
+        progress.pending = nil
         messageTimer?.cancel()
         statusToken = nil
         if let progressToken { player.removeTimeObserver(progressToken) }

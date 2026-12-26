@@ -6,6 +6,7 @@ import Combine
 @MainActor
 final class PlaybackBrightness: ObservableObject {
     @Published private(set) var percent: Int?
+    @Published private(set) var isAdjusting = false
     private var adjustment: (screen: UIScreen, original: CGFloat, applied: CGFloat)?
     private var dragLevel: CGFloat?
     private var hideTask: Task<Void, Never>?
@@ -22,6 +23,7 @@ final class PlaybackBrightness: ObservableObject {
         let level = screen.brightness
         if !stillApplied { adjustment = (screen, level, level) }
         dragLevel = level
+        isAdjusting = true
     }
 
     func move(by delta: CGFloat) {
@@ -39,6 +41,7 @@ final class PlaybackBrightness: ObservableObject {
     func end() {
         guard dragLevel != nil else { return }
         dragLevel = nil
+        isAdjusting = false
         hideTask = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(650)) } catch { return }
             self?.percent = nil
@@ -48,6 +51,7 @@ final class PlaybackBrightness: ObservableObject {
     func cancel() {
         hideTask?.cancel()
         dragLevel = nil
+        if isAdjusting { isAdjusting = false }
         if percent != nil { percent = nil }
     }
 

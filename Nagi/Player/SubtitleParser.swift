@@ -7,7 +7,7 @@ struct SubtitleCue: Sendable {
     let text: String
 }
 
-private enum SubtitleReadError: LocalizedError {
+enum SubtitleReadError: LocalizedError {
     case oversized, invalid
 
     var errorDescription: String? {
@@ -19,38 +19,62 @@ private enum SubtitleReadError: LocalizedError {
 }
 
 struct SubtitleScript: Sendable {
+    static let byteLimit = 16 * 1024 * 1024
     let cues: [SubtitleCue]
-    // A long cue may still be active after one or more shorter cues have ended.
-    private let latestEnd: [Double]
+    // Store each subtree's maximum end time at its midpoint. A long-running
+    // caption then keeps only its own search path alive, not the entire prefix.
+    private let subtreeEnd: [Double]
 
     private init(_ entries: [SubtitleCue]) {
         let sorted = entries.sorted { $0.start < $1.start }
-        var maximum = 0.0
-        latestEnd = sorted.map { cue in
-            maximum = max(maximum, cue.end)
-            return maximum
+        var ends = Array(repeating: 0.0, count: sorted.count)
+        func build(_ low: Int, _ high: Int) -> Double {
+            guard low < high else { return 0 }
+            let mid = (low + high) / 2
+            let end = max(sorted[mid].end, build(low, mid), build(mid + 1, high))
+            ends[mid] = end
+            return end
         }
+        _ = build(0, sorted.count)
+        subtreeEnd = ends
         cues = sorted
     }
 
     func text(at seconds: Double) -> String? {
         guard seconds.isFinite, seconds >= 0 else { return nil }
-        var low = 0, high = cues.count
-        while low < high {
-            let middle = low + (high - low) / 2
-            if cues[middle].start <= seconds { low = middle + 1 }
-            else { high = middle }
-        }
         var active = [String]()
-        while low > 0 && latestEnd[low - 1] > seconds && active.count < 12 {
-            low -= 1
-            if cues[low].end > seconds { active.append(cues[low].text) }
+        func collect(_ low: Int, _ high: Int) {
+            guard low < high, active.count < 12, cues[low].start <= seconds else { return }
+            let mid = (low + high) / 2
+            guard subtreeEnd[mid] > seconds else { return }
+            if cues[mid].start <= seconds {
+                collect(mid + 1, high)
+                if active.count < 12, cues[mid].end > seconds { active.append(cues[mid].text) }
+            }
+            collect(low, mid)
         }
+        collect(0, cues.count)
         return active.isEmpty ? nil : active.reversed().joined(separator: "\n")
     }
 
+    // File providers may omit the size or report a stale value. Check the
+    // actual bytes, reading at most one beyond the limit to distinguish EOF.
+    static func readData(from url: URL) throws -> Data {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var data = Data()
+        while true {
+            try Task.checkCancellation()
+            let remaining = byteLimit - data.count
+            let count = min(64 * 1024, remaining + 1)
+            guard let chunk = try file.read(upToCount: count), !chunk.isEmpty else { return data }
+            guard chunk.count <= remaining else { throw SubtitleReadError.oversized }
+            data.append(chunk)
+        }
+    }
+
     static func parse(data: Data, `extension` ext: String) throws -> SubtitleScript {
-        guard data.count <= 16 * 1024 * 1024 else { throw SubtitleReadError.oversized }
+        guard data.count <= byteLimit else { throw SubtitleReadError.oversized }
         guard let content = decode(data), !content.contains("\0") else { throw SubtitleReadError.invalid }
         let lines = content.trimmingCharacters(in: CharacterSet(charactersIn: "\u{feff}"))
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -121,12 +145,13 @@ private struct SubtitleReader {
     mutating func timedLine(_ line: String) {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         if trimmed.isEmpty { finishCue(); return }
-        if let arrow = trimmed.range(of: "-->") {
-            // VTT cue settings such as "align:start" follow the ending timestamp.
+        // An arrow in dialogue is plain text. VTT settings may follow the end time.
+        if let arrow = trimmed.range(of: "-->"),
+           let start = Self.seconds(String(trimmed[..<arrow.lowerBound])),
+           let ending = trimmed[arrow.upperBound...].split(maxSplits: 1, whereSeparator: { $0.isWhitespace }).first,
+           let end = Self.seconds(String(ending)) {
             finishCue()
-            guard let start = Self.seconds(String(trimmed[..<arrow.lowerBound])),
-                  let ending = trimmed[arrow.upperBound...].split(whereSeparator: { $0.isWhitespace }).first,
-                  let end = Self.seconds(String(ending)), end > start else { return }
+            guard end > start else { return }
             time = (start, end)
         } else if time != nil && body.count < 64 {
             body.append(trimmed)
@@ -210,7 +235,7 @@ private struct SubtitleReader {
     }
 }
 
-#if DEBUG && targetEnvironment(simulator)
+#if os(macOS) || (DEBUG && targetEnvironment(simulator))
 func checkSubtitleParser() throws {
     let srt = "\u{feff}1\r\n00:00:01,250 --> 00:00:05,000\r\n<i>你好</i>\r\n\r\n2\r\n00:00:02,000 --> 00:00:03,000\r\nHello"
     let script = try SubtitleScript.parse(data: Data(srt.utf8), extension: "SRT")

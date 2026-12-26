@@ -52,6 +52,21 @@ struct PlaybackEntry: Codable, Sendable, Equatable {
     }
 }
 
+// Decode values independently so a single incompatible record cannot
+// invalidate the rest of the dictionary. Preserve the existing JSON format.
+private struct HistoryValue: Decodable {
+    let entry: PlaybackEntry?
+
+    init(from decoder: Decoder) throws {
+        if let item = try? PlaybackEntry(from: decoder), item.duration > 0,
+           item.position >= 0, item.position <= item.duration, item.fileSize >= 0 {
+            entry = item
+        } else {
+            entry = nil
+        }
+    }
+}
+
 struct LibraryFolder: Identifiable, Sendable {
     // Stable across container moves. External mounts use UUIDs.
     static let localID = "nagi-documents"
@@ -196,21 +211,45 @@ final class VideoLibrary: ObservableObject {
     @Published var notice: String?
 
     private let rootKey = "nagi.folderBookmarks.v1"
-    private let historyURL = URL.applicationSupportDirectory.appendingPathComponent("Playback.json")
+    private let historyURL: URL
+    private var historyLoaded = false
+    private var recovery: (bytes: Data, url: URL)?
+    private var clearingHistory = false
     private let writer = DispatchQueue(label: "Nagi.playback.persistence", qos: .utility)
     private var grants: [String: FolderAccess] = [:]
     private var work: Task<Void, Never>?
     private var started = false
 
-    init() {
+    init(historyURL: URL = URL.applicationSupportDirectory.appendingPathComponent("Playback.json")) {
+        self.historyURL = historyURL
         if let data = UserDefaults.standard.data(forKey: rootKey),
            let value = try? JSONDecoder().decode([SavedRoot].self, from: data) {
             saved = value
         }
-        if let data = try? Data(contentsOf: historyURL),
-           let value = try? JSONDecoder().decode([String: PlaybackEntry].self, from: data) {
-            history = value
+        loadHistoryIfNeeded()
+    }
+
+    private func loadHistoryIfNeeded() {
+        guard !historyLoaded else { return }
+        do {
+            let bytes = try Data(contentsOf: historyURL)
+            let records = try? JSONDecoder().decode([String: HistoryValue].self, from: bytes)
+            let valid = records?.compactMapValues(\.entry) ?? [:]
+            if records?.count != valid.count {
+                let backup = historyURL.deletingLastPathComponent()
+                    .appendingPathComponent("Playback-recovery-\(UUID().uuidString).json")
+                recovery = (bytes, backup)
+                notice = "部分播放记录无法读取。已保留原文件，并载入可用记录。"
+            }
+            // New progress recorded during a temporary read failure wins.
+            history.merge(valid) { current, _ in current }
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            // First launch. Other read errors must never authorize an empty overwrite.
+        } catch {
+            notice = "暂时无法读取播放记录，已暂停写入。请稍后下拉刷新。"
+            return
         }
+        historyLoaded = true
     }
 
     var roots: [LibraryFolder] {
@@ -276,6 +315,11 @@ final class VideoLibrary: ObservableObject {
     }
 
     func refresh() {
+        if !historyLoaded {
+            let pending = !history.isEmpty
+            loadHistoryIfNeeded()
+            if historyLoaded && pending { saveHistory() }
+        }
         for i in saved.indices where grants[saved[i].id] == nil {
             do {
                 var stale = false
@@ -382,6 +426,7 @@ final class VideoLibrary: ObservableObject {
     }
 
     private func reconcileOverlaps() {
+        guard !clearingHistory else { return }
         var changed = false
         var merged = history
         for ids in index.aliases.values where ids.count > 1 {
@@ -436,21 +481,56 @@ final class VideoLibrary: ObservableObject {
         saveHistory()
     }
     func clearHistory(onSuccess: @escaping @MainActor @Sendable () -> Void) {
-        guard hasHistory else { return }
-        history.removeAll()
-        saveHistory(onSuccess: onSuccess)
+        guard hasHistory, !clearingHistory else { return }
+        loadHistoryIfNeeded()
+        guard historyLoaded else { return }
+        let before = history
+        clearingHistory = true
+        writeHistory([:]) { success in
+            self.clearingHistory = false
+            // Keep the list available for retry on failure. New progress may
+            // have arrived while the atomic replacement was in flight.
+            let changed = self.history != before
+            if success {
+                self.history = self.history.filter { before[$0.key] != $0.value }
+            }
+            if changed { self.saveHistory() }
+            self.reconcileOverlaps()
+            if success { onSuccess() }
+        }
     }
-    private func saveHistory(onSuccess: (@MainActor @Sendable () -> Void)? = nil) {
-        let snapshot = history
+
+    private func saveHistory() {
+        guard !clearingHistory else { return }
+        loadHistoryIfNeeded()
+        guard historyLoaded else { return }
+        writeHistory(history)
+    }
+
+    private func writeHistory(_ snapshot: [String: PlaybackEntry],
+                              completion: (@MainActor @Sendable (Bool) -> Void)? = nil) {
         let destination = historyURL
+        let original = recovery
         writer.async {
             do {
                 try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
                 let bytes = try JSONEncoder().encode(snapshot)
-                try bytes.write(to: destination, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-                if let onSuccess { DispatchQueue.main.async { onSuccess() } }
+                var options: Data.WritingOptions = .atomic
+                #if os(iOS)
+                options.insert(.completeFileProtectionUntilFirstUserAuthentication)
+                #endif
+                // If the backup cannot be made, leave Playback.json untouched.
+                if let original { try original.bytes.write(to: original.url, options: options) }
+                try bytes.write(to: destination, options: options)
+                DispatchQueue.main.async {
+                    self.recovery = nil
+                    completion?(true)
+                }
             } catch {
-                DispatchQueue.main.async { self.notice = "播放记录保存失败，请检查设备剩余空间。" }
+                DispatchQueue.main.async {
+                    self.notice = "播放记录保存失败，请检查设备剩余空间。"
+                    completion?(false)
+                }
             }
         }
     }

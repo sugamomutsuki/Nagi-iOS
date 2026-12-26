@@ -197,8 +197,7 @@ private func checkAudioResume(_ player: PlaybackSession) async throws {
     guard !player.playing else { throw CheckError("Resumed after disconnection") }
     player.toggle()
     player.updateScenePhase(.inactive)
-    NotificationCenter.default.post(name: AVAudioSession.interruptionNotification, object: audio,
-        userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue])
+    NotificationCenter.default.post(name: AVAudioSession.didBecomeInactiveNotification, object: audio)
     player.updateScenePhase(.active)
     guard !player.playing else { throw CheckError("Resumed after interruption") }
 }

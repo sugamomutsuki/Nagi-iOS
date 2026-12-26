@@ -65,7 +65,7 @@ struct NagiApp: App {
 
     var body: some Scene {
         WindowGroup {
-            LibraryTabs { movie, queue, source in
+            LibraryTabs(playerPresented: session != nil) { movie, queue, source in
                 guard session == nil else { return }
                 session = PlaybackSession(movie, queue: queue, library: library, source: source)
             }

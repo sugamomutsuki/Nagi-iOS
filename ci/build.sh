@@ -33,6 +33,19 @@ echo "iPhoneOS SDK $sdk"
 
 tmp=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/nagi-device.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
+
+# Run the persistence, seek and parser checks on the build host itself.
+check_swift() {
+  local name="$1" source="$2"
+  xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library \
+    -target "$(uname -m)-apple-macosx14.0" -sdk "$(xcrun --sdk macosx --show-sdk-path)" \
+    "$source" "ci/$name.swift" -o "$tmp/$name"
+  "$tmp/$name"
+}
+check_swift HistoryChecks Nagi/Library/VideoLibrary.swift
+check_swift SeekChecks Nagi/Player/PlaybackProgress.swift
+check_swift SubtitleChecks Nagi/Player/SubtitleParser.swift
+
 xcodebuild -project Nagi.xcodeproj -scheme Nagi -configuration Release \
   -destination 'generic/platform=iOS' -sdk iphoneos -derivedDataPath "$tmp/BuildData" \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
@@ -46,8 +59,8 @@ info="$app/Info.plist"
 plutil -lint "$info"
 property() { /usr/libexec/PlistBuddy -c "Print :$1" "$info"; }
 [[ "$(property CFBundleIdentifier)" == org.nagiplayer.ios ]] || fail "Bundle identifier mismatch"
-[[ "$(property CFBundleShortVersionString)" == 1.1.16 ]] || fail "Version mismatch"
-[[ "$(property CFBundleVersion)" == 19 ]] || fail "Build number mismatch"
+[[ "$(property CFBundleShortVersionString)" == 1.1.17 ]] || fail "Version mismatch"
+[[ "$(property CFBundleVersion)" == 20 ]] || fail "Build number mismatch"
 [[ "$(property UIFileSharingEnabled)" == true ]] || fail "Files sharing is disabled"
 [[ "$(property LSSupportsOpeningDocumentsInPlace)" == true ]] || fail "Open-in-place support is disabled"
 for direction in Portrait LandscapeLeft LandscapeRight; do
@@ -56,14 +69,14 @@ done
 [[ "$(property DTPlatformName)" == iphoneos ]] || fail "Incorrect platform"
 [[ "$(property CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName)" == AppIcon ]] || fail "Missing AppIcon in Info.plist"
 xcrun lipo "$app/Nagi" -verify_arch arm64
-echo "Verified org.nagiplayer.ios 1.1.16, arm64, AppIcon, Files sharing, open in place"
+echo "Verified org.nagiplayer.ios 1.1.17, arm64, AppIcon, Files sharing, open in place"
 if xcrun assetutil --info "$app/Assets.car" > "$tmp/assets.json"; then
   grep -E '"(Name|AssetType)"' "$tmp/assets.json" | sed -n '1,25p' || true
 fi
 
 mkdir -p "$tmp/Payload" output
 ditto --norsrc --noextattr --noqtn "$app" "$tmp/Payload/Nagi.app"
-ipa="output/Nagi-1.1.16-unsigned.ipa"
+ipa="output/Nagi-1.1.17-unsigned.ipa"
 (cd "$tmp" && /usr/bin/zip -qry Nagi.ipa Payload)
 unzip -tq "$tmp/Nagi.ipa"
 mv "$tmp/Nagi.ipa" "$ipa"

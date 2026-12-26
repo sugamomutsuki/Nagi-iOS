@@ -43,7 +43,7 @@ struct PlayerScreen: View {
     }
 
     private var hideRequest: HideRequest? {
-        guard chrome, phase == .active, session.playing, session.ready, !voiceOver,
+        guard chrome, !brightness.isAdjusting, phase == .active, session.playing, session.ready, !voiceOver,
               let duration = controlHideDelay.duration else { return nil }
         return HideRequest(duration: duration, interaction: interaction)
     }
@@ -147,7 +147,9 @@ struct PlayerScreen: View {
         let showBar = chrome || session.scrubbing
         let canAdjustBrightness = brightnessGesture && session.ready && phase == .active
             && !session.scrubbing && !session.holding && !closing && popup == nil
-        let dimming: Double = popup == nil ? (chrome ? 0.19 : 0) : (popup == .info ? 0.19 : 0.22)
+        // Keep the controls in place while judging the video's actual brightness.
+        let dimControls = chrome && !brightness.isAdjusting
+        let dimming: Double = popup == nil ? (dimControls ? 0.19 : 0) : (popup == .info ? 0.19 : 0.22)
         return ZStack {
             PlaybackSurface(player: session.player, ambient: ambient, hasFrame: $hasFrame)
                 .allowsHitTesting(false)
