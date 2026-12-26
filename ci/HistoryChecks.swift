@@ -34,7 +34,8 @@ struct HistoryChecks {
         precondition(!initial.hasHistory && initial.notice == nil && initial.subtitleInventory() == nil)
         try await checkImports(root: root, movie: a)
         initial.record(a, position: 3, duration: 10, finished: false)
-        try await waitFor { saved()?[a.id]?.position == 3 }
+        initial.record(b, position: 1, duration: 10, finished: false)
+        try await waitFor { saved()?.count == 2 }
         let original = try Data(contentsOf: url)
         guard var malformed = try JSONSerialization.jsonObject(with: original) as? [String: Any] else {
             fatalError("Expected a playback history dictionary")
@@ -43,9 +44,10 @@ struct HistoryChecks {
         let damaged = try JSONSerialization.data(withJSONObject: malformed)
         try damaged.write(to: url)
         let library = VideoLibrary(historyURL: url)
-        precondition(library.resumeTime(for: a) == 3 && library.notice != nil)
+        precondition(library.resumeTime(for: a) == 3 && library.resumeTime(for: b) == 1 && library.notice != nil)
         library.record(b, position: 2, duration: 10, finished: false)
-        try await waitFor { saved()?.count == 2 }
+        try await waitFor { saved()?[b.id]?.position == 2 }
+        precondition(saved()?.count == 2 && saved()?[a.id]?.position == 3)
         let entries = try files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
         precondition(entries.contains { (try? Data(contentsOf: $0)) == damaged })
 
@@ -128,10 +130,22 @@ struct HistoryChecks {
             preconditionFailure("Removed a file changed after preview")
         } catch {}
         let latest = try await SubtitleFiles.unmatched(for: [replaced], in: base)
+        precondition(latest.count == 1 && latest[0].url == stale)
         try SubtitleFiles.removeImport(stale, key: old, matching: latest[0], in: base)
         precondition(!manager.fileExists(atPath: stale.path))
         for kept in [original, live, legacy, alias, unrelated] {
             precondition(manager.fileExists(atPath: kept.path))
+        }
+        let afterRemoval = try await SubtitleFiles.unmatched(for: [replaced], in: base)
+        precondition(afterRemoval.isEmpty)
+        // The player can remove its own selected copy without affecting the
+        // same file name in a different movie's folder or the supplied source.
+        let other = try store(SubtitleFiles.digest("other-movie"))
+        try SubtitleFiles.removeImport(live, key: current, in: base)
+        precondition(!manager.fileExists(atPath: live.path))
+        for kept in [original, other, legacy] {
+            let data = try Data(contentsOf: kept)
+            precondition(data == Data("origin".utf8))
         }
         print("PASS • Subtitle copy isolation, movie replacement, link safety and explicit removal")
     }
