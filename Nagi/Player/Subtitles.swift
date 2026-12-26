@@ -1,6 +1,5 @@
 import Foundation
 import Combine
-import CryptoKit
 import AVFoundation
 
 private struct SubtitlePreference: Codable {
@@ -20,8 +19,7 @@ struct SubtitleStyle: Equatable, Codable, Sendable {
     var includeInPNG = false
 }
 
-private enum SubtitleFiles {
-    static let formats: Set<String> = ["srt", "vtt", "ass", "ssa"]
+private extension SubtitleFiles {
     static let languages = [
         "zh": "中文", "chi": "中文", "zho": "中文", "zh-cn": "简体中文", "zh-hans": "简体中文",
         "chs": "简体中文", "zh-tw": "繁體中文", "zh-hant": "繁體中文", "cht": "繁體中文",
@@ -33,43 +31,11 @@ private enum SubtitleFiles {
         "sdh", "cc", "forced", "default", "signs", "foreign", "full", "hi", "简", "繁"
     ]
 
-    static func digest(_ value: String) -> String {
-        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
-    }
-
-    static func key(for movie: Movie) -> String {
-        // The same file can be reached through more than one mount. A replacement
-        // at that path must not inherit the previous movie's tracks or delay.
-        let stamp = movie.modified.timeIntervalSinceReferenceDate.bitPattern
-        return digest("v2\0\(movie.storageID)\0\(movie.size)\0\(stamp)")
-    }
-
     struct File: Sendable {
         let url: URL
         let imported: Bool
         var id: String { (imported ? "import/" : "file/") + url.lastPathComponent }
         var base: String { url.deletingPathExtension().lastPathComponent }
-    }
-
-    static func folder(_ key: String) -> URL {
-        URL.applicationSupportDirectory.appendingPathComponent("Subtitles", isDirectory: true)
-            .appendingPathComponent(key, isDirectory: true)
-    }
-
-    static func removeImport(_ url: URL, key: String) throws {
-        // A missing movie can be on a disconnected mount. Only ever remove
-        // the individual copy the user chose in the current movie's folder.
-        let directory = folder(key)
-        let copy = directory.appendingPathComponent(url.lastPathComponent)
-        guard !key.isEmpty, copy.standardizedFileURL == url.standardizedFileURL,
-              formats.contains(copy.pathExtension.lowercased()) else { throw Failure.format }
-        for parent in [directory.deletingLastPathComponent(), directory] {
-            let flags = try parent.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            guard flags.isDirectory == true, flags.isSymbolicLink == false else { throw Failure.format }
-        }
-        let flags = try copy.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        guard flags.isRegularFile == true, flags.isSymbolicLink == false else { throw Failure.format }
-        try FileManager.default.removeItem(at: copy)
     }
 
     // Strip only subtitle qualifiers. A longer sibling movie name takes precedence,

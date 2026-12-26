@@ -376,3 +376,88 @@ func checkSubtitleHaptics() -> Bool {
         && delayTenths(0.3 - 0.2 - 0.1) == 0 && delayTenths(-5.1) == -50 && delayTenths(5.1) == 50
 }
 #endif
+
+// Keep the normal Settings layout intact. Unmatched copies are reachable even
+// after their original movie has been replaced or removed from the library.
+struct SubtitleCopyCleanup: ViewModifier {
+    @EnvironmentObject private var library: VideoLibrary
+    @State private var scan: UUID?
+    @State private var copies: [SubtitleFiles.Copy] = []
+    @State private var inspecting = false
+    @State private var reviewing = false
+    @State private var selection: SubtitleFiles.Copy?
+    @State private var message: String?
+
+    func body(content: Content) -> some View {
+        content
+            .contentShape(Rectangle())
+            .contextMenu {
+                Button("管理未匹配的字幕副本", systemImage: "captions.bubble") {
+                    inspecting = true
+                }
+                .disabled(inspecting)
+            }
+            .task(id: inspecting) {
+                guard inspecting else { return }
+                defer { inspecting = false }
+                // A folder may have gone offline since the last foreground scan.
+                await library.waitForRefresh()
+                guard !Task.isCancelled else { return }
+                guard let current = library.completedScan, let movies = library.subtitleInventory() else {
+                    message = "请确认所有挂载文件夹均可访问，刷新影片库后再试。"
+                    return
+                }
+                do {
+                    let result = try await SubtitleFiles.unmatched(for: movies)
+                    guard !Task.isCancelled else { return }
+                    guard current == library.completedScan else {
+                        message = "影片库已更新，请重新检查。"
+                        return
+                    }
+                    scan = current
+                    copies = result
+                    reviewing = true
+                } catch {
+                    if !Task.isCancelled { message = "暂时无法读取字幕副本，请稍后重试。" }
+                }
+            }
+            .confirmationDialog(copies.isEmpty ? "没有未匹配的字幕副本" : "选择要移除的字幕副本",
+                                isPresented: $reviewing, titleVisibility: .visible) {
+                ForEach(copies) { copy in
+                    Button(label(copy)) { selection = copy }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                if !copies.isEmpty { Text("这些副本与当前影片库不匹配，可能属于已替换、移走或取消挂载的影片。") }
+            }
+            .alert("移除字幕副本？", isPresented: Binding(
+                get: { selection != nil }, set: { if !$0 { selection = nil } }
+            ), presenting: selection) { copy in
+                Button("移除", role: .destructive) {
+                    guard let scan, scan == library.completedScan else {
+                        message = "影片库已更新，请重新检查。"
+                        return
+                    }
+                    do {
+                        try SubtitleFiles.removeImport(copy.url, key: copy.key, matching: copy)
+                        copies.removeAll { $0 == copy }
+                    } catch {
+                        message = "未能移除，请重新检查字幕副本。"
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: { copy in
+                Text("仅移除 Nagi 内的副本，保留原文件。\n\(label(copy))")
+            }
+            .alert("字幕副本", isPresented: Binding(
+                get: { message != nil }, set: { if !$0 { message = nil } }
+            )) {
+                Button("好") { message = nil }
+            } message: { Text(message ?? "") }
+    }
+
+    private func label(_ copy: SubtitleFiles.Copy) -> String {
+        let size = ByteCountFormatter.string(fromByteCount: Int64(copy.size), countStyle: .file)
+        return "\(copy.url.lastPathComponent) · \(size) · \(copy.date.formatted())"
+    }
+}

@@ -36,13 +36,14 @@ trap 'rm -rf "$tmp"' EXIT
 
 # Run the persistence, seek and parser checks on the build host itself.
 check_swift() {
-  local name="$1" source="$2"
+  local name="$1"
+  shift
   xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library \
     -target "$(uname -m)-apple-macosx14.0" -sdk "$(xcrun --sdk macosx --show-sdk-path)" \
-    "$source" "ci/$name.swift" -o "$tmp/$name"
+    "$@" "ci/$name.swift" -o "$tmp/$name"
   "$tmp/$name"
 }
-check_swift HistoryChecks Nagi/Library/VideoLibrary.swift
+check_swift HistoryChecks Nagi/Library/VideoLibrary.swift Nagi/Player/SubtitleFiles.swift
 check_swift SeekChecks Nagi/Player/PlaybackProgress.swift
 check_swift SubtitleChecks Nagi/Player/SubtitleParser.swift
 

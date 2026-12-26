@@ -31,7 +31,8 @@ struct HistoryChecks {
         }
 
         let initial = VideoLibrary(historyURL: url)
-        precondition(!initial.hasHistory && initial.notice == nil)
+        precondition(!initial.hasHistory && initial.notice == nil && initial.subtitleInventory() == nil)
+        try await checkImports(root: root, movie: a)
         initial.record(a, position: 3, duration: 10, finished: false)
         try await waitFor { saved()?[a.id]?.position == 3 }
         let original = try Data(contentsOf: url)
@@ -85,5 +86,52 @@ struct HistoryChecks {
         let filesAfterRecovery = try files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
         precondition(filesAfterRecovery.contains { (try? Data(contentsOf: $0)) == truncated })
         print("PASS • Playback history recovery, clear failure, retry and concurrent progress")
+    }
+
+    private static func checkImports(root: URL, movie: Movie) async throws {
+        let manager = FileManager.default
+        let base = root.appendingPathComponent("Subtitles", isDirectory: true)
+        let replaced = Movie(id: movie.id, url: movie.url, size: movie.size + 1, modified: movie.modified,
+                             rootID: movie.rootID, parentID: movie.parentID)
+        let old = SubtitleFiles.key(for: movie)
+        let current = SubtitleFiles.key(for: replaced)
+        let original = root.appendingPathComponent("source.srt")
+        try Data("origin".utf8).write(to: original)
+        func store(_ key: String) throws -> URL {
+            let parent = base.appendingPathComponent(key, isDirectory: true)
+            try manager.createDirectory(at: parent, withIntermediateDirectories: true)
+            let url = parent.appendingPathComponent("copy.srt")
+            try manager.copyItem(at: original, to: url)
+            return url
+        }
+        let stale = try store(old)
+        let live = try store(current)
+        let legacy = try store(SubtitleFiles.digest(movie.id))
+        let unrelated = try store("other")
+        let alias = stale.deletingLastPathComponent().appendingPathComponent("linked.srt")
+        try manager.createSymbolicLink(at: alias, withDestinationURL: original)
+        let linkedFolder = base.appendingPathComponent(SubtitleFiles.digest("link"))
+        try manager.createSymbolicLink(at: linkedFolder, withDestinationURL: root)
+        let result = try await SubtitleFiles.unmatched(for: [replaced], in: base)
+        precondition(result.count == 1 && result[0].url == stale)
+        for invalid in [live, original, alias, linkedFolder.appendingPathComponent("source.srt")] {
+            let key = invalid == live ? old : invalid.deletingLastPathComponent().lastPathComponent
+            do {
+                try SubtitleFiles.removeImport(invalid, key: key, in: base)
+                preconditionFailure("Removed a file outside the selected subtitle folder")
+            } catch {}
+        }
+        try Data("changed".utf8).write(to: stale)
+        do {
+            try SubtitleFiles.removeImport(stale, key: old, matching: result[0], in: base)
+            preconditionFailure("Removed a file changed after preview")
+        } catch {}
+        let latest = try await SubtitleFiles.unmatched(for: [replaced], in: base)
+        try SubtitleFiles.removeImport(stale, key: old, matching: latest[0], in: base)
+        precondition(!manager.fileExists(atPath: stale.path))
+        for kept in [original, live, legacy, alias, unrelated] {
+            precondition(manager.fileExists(atPath: kept.path))
+        }
+        print("PASS • Subtitle copy isolation, movie replacement, link safety and explicit removal")
     }
 }

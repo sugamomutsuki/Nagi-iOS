@@ -208,6 +208,7 @@ final class VideoLibrary: ObservableObject {
     @Published private var saved: [SavedRoot] = []
     @Published private var history: [String: PlaybackEntry] = [:]
     @Published private(set) var scanning = false
+    private(set) var completedScan: UUID?
     @Published var notice: String?
 
     private let rootKey = "nagi.folderBookmarks.v1"
@@ -315,6 +316,7 @@ final class VideoLibrary: ObservableObject {
     }
 
     func refresh() {
+        completedScan = nil
         if !historyLoaded {
             let pending = !history.isEmpty
             loadHistoryIfNeeded()
@@ -345,10 +347,15 @@ final class VideoLibrary: ObservableObject {
             // A slow file provider must not prevent the user from playing local movies.
             let local = Task.detached(priority: .userInitiated) { try LibraryIndex.readDocuments() }
             let scan = Task.detached(priority: .userInitiated) { try LibraryIndex.read(scopes) }
+            var readLocal = false, readMounts = false
             await withTaskCancellationHandler {
-                if let result = try? await local.value, !Task.isCancelled { documents = result }
+                if let result = try? await local.value, !Task.isCancelled {
+                    documents = result
+                    readLocal = true
+                }
                 if let result = try? await scan.value, !Task.isCancelled {
                     index = result
+                    readMounts = true
                     reconcileOverlaps()
                 }
             } onCancel: {
@@ -358,6 +365,8 @@ final class VideoLibrary: ObservableObject {
             guard !Task.isCancelled else { return }
             if documents.skipped || index.skipped {
                 notice = "部分文件暂时无法读取，请检查文件夹权限后下拉刷新。"
+            } else if readLocal && readMounts {
+                completedScan = UUID()
             }
             scanning = false
         }
@@ -447,6 +456,16 @@ final class VideoLibrary: ObservableObject {
             }
         }
         if changed { history = merged; saveHistory() }
+    }
+
+    // Only enumerate unmatched imports on request and after a complete scan.
+    func subtitleInventory() -> [Movie]? {
+        guard completedScan != nil, !scanning,
+              !roots.contains(where: \.unavailable),
+              !documents.folders.values.contains(where: \.unavailable),
+              !index.folders.values.contains(where: \.unavailable) else { return nil }
+        return documents.movies.values.map { subtitleSource(for: $0) }
+            + index.movies.values.map { subtitleSource(for: $0) }
     }
 
     func subtitleSource(for movie: Movie) -> Movie {
