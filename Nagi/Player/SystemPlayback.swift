@@ -7,7 +7,7 @@ import Observation
 @MainActor
 final class SystemPlayback {
     @MainActor @Observable
-    private final class Model: MediaSessionRepresentable {
+    fileprivate final class Model: MediaSessionRepresentable {
         let id: String
         var content: (any MediaContentRepresentable)?
         var playbackSnapshot: MediaPlaybackSnapshot?
