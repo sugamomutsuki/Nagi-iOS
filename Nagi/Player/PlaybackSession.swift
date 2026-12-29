@@ -119,7 +119,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
         open(movie)
     }
 
-    private func open(_ next: Movie) {
+    private func open(_ next: Movie, allowResume: Bool = true) {
         loader?.cancel()
         statusToken = nil
         seekWorker?.cancel()
@@ -152,7 +152,8 @@ final class PlaybackSession: ObservableObject, Identifiable {
             guard !Task.isCancelled else { return }
             let item = AVPlayerItem(asset: asset)
             self.duration = metadata.duration
-            let resume = UserDefaults.standard.bool(forKey: NagiKeys.resume) ? self.library.resumeTime(for: next) : 0
+            let shouldResume = allowResume && UserDefaults.standard.bool(forKey: NagiKeys.resume)
+            let resume = shouldResume ? self.library.resumeTime(for: next) : 0
             self.statusToken = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
                 Task { @MainActor in
                     guard let self, self.player.currentItem === item, self.errorText == nil else { return }
@@ -352,16 +353,17 @@ final class PlaybackSession: ObservableObject, Identifiable {
         progress.confirm(duration)
         finished = true
         holding = false
-        pause()
-        switch mode {
-        case .stop: break
-        case .repeatOne:
-            playing = true
+        // Only a real stop should publish a pause and reveal the controls.
+        // Save the completed movie before open resets progress or seek rewinds.
+        switch mode.action(after: movie, in: queue) {
+        case .stop:
+            pause()
+        case .replay:
+            persist()
             seek(0, kind: .automatic)
-        case .next:
-            if let i = queue.firstIndex(where: { $0.id == movie.id }), i + 1 < queue.count {
-                open(queue[i + 1])
-            }
+        case .open(let index, let allowResume):
+            persist()
+            open(queue[index], allowResume: allowResume)
         }
     }
 

@@ -44,7 +44,7 @@ check_swift() {
   "$tmp/$name"
 }
 check_swift HistoryChecks Nagi/Library/VideoLibrary.swift Nagi/Player/SubtitleFiles.swift
-check_swift SeekChecks Nagi/Player/PlaybackProgress.swift
+check_swift SeekChecks Nagi/Player/PlaybackProgress.swift Nagi/Player/EndMode.swift
 check_swift SubtitleChecks Nagi/Player/SubtitleParser.swift
 
 xcodebuild -project Nagi.xcodeproj -scheme Nagi -configuration Release \
@@ -60,8 +60,8 @@ info="$app/Info.plist"
 plutil -lint "$info"
 property() { /usr/libexec/PlistBuddy -c "Print :$1" "$info"; }
 [[ "$(property CFBundleIdentifier)" == org.nagiplayer.ios ]] || fail "Bundle identifier mismatch"
-[[ "$(property CFBundleShortVersionString)" == 1.1.19 ]] || fail "Version mismatch"
-[[ "$(property CFBundleVersion)" == 22 ]] || fail "Build number mismatch"
+[[ "$(property CFBundleShortVersionString)" == 1.1.20 ]] || fail "Version mismatch"
+[[ "$(property CFBundleVersion)" == 23 ]] || fail "Build number mismatch"
 [[ "$(property UIBackgroundModes:0)" == audio ]] || fail "Background audio is disabled"
 [[ "$(property UIFileSharingEnabled)" == true ]] || fail "Files sharing is disabled"
 [[ "$(property LSSupportsOpeningDocumentsInPlace)" == true ]] || fail "Open-in-place support is disabled"
@@ -73,14 +73,14 @@ done
 xcrun lipo "$app/Nagi" -verify_arch arm64
 xcrun otool -L "$app/Nagi" > "$tmp/libraries.txt"
 grep -Fq 'NowPlaying.framework/' "$tmp/libraries.txt" || fail "Missing system Now Playing framework"
-echo "Verified org.nagiplayer.ios 1.1.19, arm64, AppIcon, Now Playing, background audio, Files sharing, open in place"
+echo "Verified org.nagiplayer.ios 1.1.20, arm64, AppIcon, Now Playing, background audio, Files sharing, open in place"
 if xcrun assetutil --info "$app/Assets.car" > "$tmp/assets.json"; then
   grep -E '"(Name|AssetType)"' "$tmp/assets.json" | sed -n '1,25p' || true
 fi
 
 mkdir -p "$tmp/Payload" output
 ditto --norsrc --noextattr --noqtn "$app" "$tmp/Payload/Nagi.app"
-ipa="output/Nagi-1.1.19-unsigned.ipa"
+ipa="output/Nagi-1.1.20-unsigned.ipa"
 (cd "$tmp" && /usr/bin/zip -qry Nagi.ipa Payload)
 unzip -tq "$tmp/Nagi.ipa"
 mv "$tmp/Nagi.ipa" "$ipa"

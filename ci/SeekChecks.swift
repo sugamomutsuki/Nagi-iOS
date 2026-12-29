@@ -1,6 +1,31 @@
 @main
 struct SeekChecks {
+    private struct Clip: Identifiable {
+        let id: Int
+    }
+
+    private static func checkEndModes() {
+        let a = Clip(id: 7), b = Clip(id: 2), c = Clip(id: 5)
+        let queue = [a, b, c]
+        precondition(EndMode.allCases.map(\.rawValue) == ["stop", "next", "repeatOne", "repeatAll"])
+        precondition(EndMode(rawValue: "repeatAll") == .repeatAll)
+        precondition(EndMode.stop.action(after: a, in: queue) == .stop)
+        precondition(EndMode.repeatOne.action(after: b, in: queue) == .replay)
+        for mode in [EndMode.next, .repeatAll] {
+            precondition(mode.action(after: a, in: queue) == .open(index: 1, allowResume: true))
+            precondition(mode.action(after: b, in: queue) == .open(index: 2, allowResume: true))
+            precondition(mode.action(after: a, in: []) == .stop)
+            precondition(mode.action(after: c, in: [a, b]) == .stop)
+        }
+        precondition(EndMode.next.action(after: c, in: queue) == .stop)
+        precondition(EndMode.next.action(after: a, in: [a]) == .stop)
+        precondition(EndMode.repeatAll.action(after: c, in: queue) == .open(index: 0, allowResume: false))
+        precondition(EndMode.repeatAll.action(after: a, in: [a]) == .replay)
+        print("PASS • End modes, queue order, resume, wrap to zero and single-item replay")
+    }
+
     static func main() {
+        checkEndModes()
         var progress = PlaybackProgress()
         let resume = PlaybackProgress.Seek(seconds: 30, kind: .automatic)
         precondition(progress.resolve(resume, completed: true) == .success)

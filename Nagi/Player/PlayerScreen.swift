@@ -43,7 +43,10 @@ struct PlayerScreen: View {
     }
 
     private var hideRequest: HideRequest? {
-        guard chrome, !brightness.isAdjusting, phase == .active, session.playing, session.ready, !voiceOver,
+        // Once the first frame has appeared, advancing the queue must not
+        // reset a running timeout, even when each clip is shorter than it.
+        guard chrome, !brightness.isAdjusting, phase == .active, session.playing,
+              session.ready || hasFrame, !voiceOver,
               let duration = controlHideDelay.duration else { return nil }
         return HideRequest(duration: duration, interaction: interaction)
     }
@@ -114,11 +117,11 @@ struct PlayerScreen: View {
             if !now && phase == .active && jump == nil { controls = true }
         }
         .onChange(of: session.ready) { _, ready in
+            // Presentation and user actions own visibility across item changes.
             swipe = nil
             jump = nil
             brightness.cancel()
             if !ready { popup = nil }
-            showControls()
         }
         .onChange(of: brightnessGesture) { _, enabled in
             if !enabled { brightness.restore() }
@@ -447,7 +450,7 @@ struct PlayerScreen: View {
     private func initialHeight(_ page: OverlayPage) -> CGFloat {
         switch page {
         case .speed: return 224
-        case .options: return 286
+        case .options: return 154 + 44 * CGFloat(EndMode.allCases.count)
         case .captions: return 200
         case .info: return 0
         }

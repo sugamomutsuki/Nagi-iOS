@@ -24,24 +24,6 @@ enum ControlHideDelay: Int, CaseIterable {
     var duration: Duration? { self == .never ? nil : .seconds(rawValue) }
 }
 
-enum EndMode: String, CaseIterable {
-    case stop, next, repeatOne
-    var title: String {
-        switch self {
-        case .stop: "播完暂停"
-        case .next: "连续播放"
-        case .repeatOne: "单片循环"
-        }
-    }
-    var icon: String {
-        switch self {
-        case .stop: "pause.circle"
-        case .next: "forward.end"
-        case .repeatOne: "repeat.1"
-        }
-    }
-}
-
 func rateText(_ speed: Double) -> String {
     String(format: speed.truncatingRemainder(dividingBy: 0.5) == 0 ? "%.1f×" : "%.2f×", speed)
 }
