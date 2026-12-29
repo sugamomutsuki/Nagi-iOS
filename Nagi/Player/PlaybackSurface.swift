@@ -6,7 +6,7 @@ import UIKit
 
 /// The foreground always uses the original AVPlayerLayer, including during seeks.
 struct PlaybackSurface: UIViewRepresentable {
-    let player: AVPlayer
+    let session: PlaybackSession
     let ambient: Bool
     @Binding var hasFrame: Bool
 
@@ -15,24 +15,28 @@ struct PlaybackSurface: UIViewRepresentable {
         canvas.onFirstFrame = { [binding = $hasFrame] in
             withAnimation(.easeOut(duration: 0.16)) { binding.wrappedValue = true }
         }
-        canvas.configure(player: player, ambient: ambient)
+        canvas.configure(session: session, ambient: ambient)
         return canvas
     }
 
     func updateUIView(_ canvas: MovieCanvas, context: Context) {
-        canvas.configure(player: player, ambient: ambient)
+        canvas.configure(session: session, ambient: ambient)
     }
 
     static func dismantleUIView(_ canvas: MovieCanvas, coordinator: ()) {
         canvas.onFirstFrame = nil
-        canvas.configure(player: nil, ambient: false)
+        canvas.configure(session: nil, ambient: false)
     }
 }
 
 final class MovieCanvas: UIView {
+    private weak var session: PlaybackSession?
     private let video = AVPlayerLayer()
     var onFirstFrame: (() -> Void)?
     private var firstFrameObservation: NSKeyValueObservation?
+    // Fade the two bars together, independently of their frequent color changes.
+    private let ambientLayer = CALayer()
+    private var pendingAmbientFade: CFTimeInterval?
     // Each bar samples its own strip of the same tiny, diffused color map.
     private let nearEdge = CALayer()
     private let farEdge = CALayer()
@@ -55,9 +59,10 @@ final class MovieCanvas: UIView {
         backgroundColor = .black
         clipsToBounds = true
         isUserInteractionEnabled = false
+        layer.addSublayer(ambientLayer)
         for edge in [nearEdge, farEdge] {
             edge.magnificationFilter = .linear
-            layer.addSublayer(edge)
+            ambientLayer.addSublayer(edge)
         }
         let outside = UIColor.black.withAlphaComponent(0.60).cgColor
         let inside = UIColor.black.withAlphaComponent(0.14).cgColor
@@ -82,7 +87,9 @@ final class MovieCanvas: UIView {
 
     required init?(coder: NSCoder) { nil }
 
-    func configure(player: AVPlayer?, ambient enabled: Bool) {
+    func configure(session: PlaybackSession?, ambient enabled: Bool) {
+        self.session = session
+        let player = session?.player
         if video.player !== player {
             stopSampling()
             itemObservation = nil
@@ -99,9 +106,14 @@ final class MovieCanvas: UIView {
     }
 
     private func syncItem() {
-        stopSampling()
         let item = video.player?.currentItem
+        // Multiple queued KVO callbacks can already point at the same new item.
+        if let item, observedItem === item { return }
+        stopSampling()
         observedItem = item
+        if item != nil, ambient, active {
+            pendingAmbientFade = session?.opening.ambientFadeDuration
+        }
         sizeObservation = item?.observe(\.presentationSize, options: [.new]) { [weak self] _, _ in
             DispatchQueue.main.async { self?.setNeedsLayout() }
         }
@@ -126,9 +138,15 @@ final class MovieCanvas: UIView {
     }
 
     private func layoutEdges(around picture: CGRect) {
+        ambientLayer.frame = bounds
         let sides = bounds.width - picture.width > 1
         let length = sides ? bounds.width : bounds.height
         let space = sides ? bounds.width - picture.width : bounds.height - picture.height
+        // Don't carry an unused entrance over to a later manual rotation.
+        if space <= 1, !bounds.isEmpty, let size = observedItem?.presentationSize,
+           size.width > 0, size.height > 0 {
+            pendingAmbientFade = nil
+        }
         let depth = max(0, space * 0.5)
         let fraction = min(0.5, depth / max(1, length))
         falloff.frame = bounds
@@ -159,6 +177,7 @@ final class MovieCanvas: UIView {
 
     @objc private func activityChanged(_ notification: Notification) {
         active = notification.name == UIApplication.didBecomeActiveNotification
+        if !active { pendingAmbientFade = nil }
         refreshVisibility()
     }
 
@@ -211,6 +230,7 @@ final class MovieCanvas: UIView {
 
     private func stopSampling() {
         suspendSampling()
+        pendingAmbientFade = nil
         orientationTask?.cancel()
         orientationTask = nil
         if let output { observedItem?.remove(output) }
@@ -218,6 +238,7 @@ final class MovieCanvas: UIView {
         orientation = .identity
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        ambientLayer.removeAnimation(forKey: "ambientEntrance")
         for edge in [nearEdge, farEdge] {
             edge.removeAllAnimations()
             edge.contents = nil
@@ -267,14 +288,26 @@ final class MovieCanvas: UIView {
         guard let image, let item = observedItem, item === video.player?.currentItem else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        // Start on the first usable image. Later samples update color only.
+        if let duration = pendingAmbientFade {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0
+            fade.toValue = 1
+            fade.duration = duration
+            fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            ambientLayer.add(fade, forKey: "ambientEntrance")
+        }
         for edge in [nearEdge, farEdge] {
-            let transition = CATransition()
-            transition.type = .fade
-            transition.duration = max(0.18, interval)
-            transition.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            edge.add(transition, forKey: "colorFade")
+            if pendingAmbientFade == nil {
+                let transition = CATransition()
+                transition.type = .fade
+                transition.duration = max(0.18, interval)
+                transition.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                edge.add(transition, forKey: "colorFade")
+            }
             edge.contents = image
         }
+        pendingAmbientFade = nil
         CATransaction.commit()
     }
 }

@@ -154,7 +154,7 @@ struct PlayerScreen: View {
         let dimControls = chrome && !brightness.isAdjusting
         let dimming: Double = popup == nil ? (dimControls ? 0.19 : 0) : (popup == .info ? 0.19 : 0.22)
         return ZStack {
-            PlaybackSurface(player: session.player, ambient: ambient, hasFrame: $hasFrame)
+            PlaybackSurface(session: session, ambient: ambient, hasFrame: $hasFrame)
                 .allowsHitTesting(false)
             if let poster = session.openingPoster, (!hasFrame || !presented), session.errorText == nil, !closing {
                 Image(uiImage: poster)
@@ -184,7 +184,9 @@ struct PlayerScreen: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 340).padding(.horizontal, 30)
             } else if !session.ready {
-                if presented && !closing { ProgressView().controlSize(.large) }
+                if presented && !closing && session.opening.showsLoadingIndicator {
+                    ProgressView().controlSize(.large)
+                }
             } else {
                 transport(size: size).revealed(chrome, reduce: reduced)
             }

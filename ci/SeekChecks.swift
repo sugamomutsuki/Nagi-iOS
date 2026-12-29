@@ -22,6 +22,15 @@ struct SeekChecks {
         precondition(EndMode.repeatAll.action(after: c, in: queue) == .open(index: 0, allowResume: false))
         precondition(EndMode.repeatAll.action(after: a, in: [a]) == .replay)
         print("PASS • End modes, queue order, resume, wrap to zero and single-item replay")
+
+        let manual = MovieOpening.manual
+        precondition(manual.showsLoadingIndicator && manual.ambientFadeDuration == nil && manual.allowResume)
+        for resume in [true, false] {
+            let advance = MovieOpening.autoAdvance(allowResume: resume)
+            precondition(!advance.showsLoadingIndicator && advance.ambientFadeDuration == 1)
+            precondition(advance.allowResume == resume)
+        }
+        print("PASS • Manual loading indicator and one-second ambient fade on advance and wrap")
     }
 
     static func main() {

@@ -12,6 +12,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
     let source: MovieSource?
     let openingPoster: UIImage?
     private var waitingForPresentation = false
+    private(set) var opening: MovieOpening = .manual
     @Published private(set) var movie: Movie
     @Published private(set) var metadata = MovieMetadata()
     @Published private(set) var duration = 0.0
@@ -116,10 +117,11 @@ final class PlaybackSession: ObservableObject, Identifiable {
         timeControlToken = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in self?.syncSystemPlayback() }
         }
-        open(movie)
+        open(movie, via: .manual)
     }
 
-    private func open(_ next: Movie, allowResume: Bool = true) {
+    private func open(_ next: Movie, via origin: MovieOpening) {
+        opening = origin
         loader?.cancel()
         statusToken = nil
         seekWorker?.cancel()
@@ -152,7 +154,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
             guard !Task.isCancelled else { return }
             let item = AVPlayerItem(asset: asset)
             self.duration = metadata.duration
-            let shouldResume = allowResume && UserDefaults.standard.bool(forKey: NagiKeys.resume)
+            let shouldResume = origin.allowResume && UserDefaults.standard.bool(forKey: NagiKeys.resume)
             let resume = shouldResume ? self.library.resumeTime(for: next) : 0
             self.statusToken = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
                 Task { @MainActor in
@@ -363,7 +365,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
             seek(0, kind: .automatic)
         case .open(let index, let allowResume):
             persist()
-            open(queue[index], allowResume: allowResume)
+            open(queue[index], via: .autoAdvance(allowResume: allowResume))
         }
     }
 

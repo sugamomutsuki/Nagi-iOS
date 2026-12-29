@@ -8,6 +8,21 @@ private extension View {
         scrollEdgeEffectStyle(.soft, for: .top)
             .toolbar(removing: .search)
     }
+
+    @ViewBuilder func folderButtonStyle(grid: Bool) -> some View {
+        if grid {
+            buttonStyle(GlassFolderStyle())
+        } else {
+            buttonStyle(.plain)
+        }
+    }
+}
+
+private struct GlassFolderStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        // The interactive glass supplies press feedback without dimming the label.
+        configuration.label
+    }
 }
 
 private struct VideoActions {
@@ -366,7 +381,7 @@ private struct LibraryItems: View {
             ForEach(folders) { item in
                 let mounted = library.isMount(item.id)
                 folderLink(item, mounted: mounted)
-                    .buttonStyle(.plain)
+                    .folderButtonStyle(grid: grid)
                     .contextMenu {
                         if mounted {
                             if item.unavailable {

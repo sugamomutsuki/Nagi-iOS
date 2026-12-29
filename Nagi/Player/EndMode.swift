@@ -1,3 +1,17 @@
+/// How the movie was opened, independent of subsequent playback mode changes.
+enum MovieOpening: Equatable {
+    case manual
+    case autoAdvance(allowResume: Bool)
+
+    var showsLoadingIndicator: Bool { self == .manual }
+    var ambientFadeDuration: Double? { self == .manual ? nil : 1.0 }
+
+    var allowResume: Bool {
+        if case .autoAdvance(let resume) = self { return resume }
+        return true
+    }
+}
+
 enum EndMode: String, CaseIterable {
     // Raw values are shared by Settings and the player via player.mode.
     case stop, next, repeatOne, repeatAll
