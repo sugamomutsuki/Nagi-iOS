@@ -12,6 +12,15 @@ struct PlaybackProgress {
     private(set) var confirmed: Double?
     private var savedAt: Double?
 
+    // Background playback advances without publishing UI positions. During rapid
+    // skips the seek destination is newer than the decoder's current time.
+    static func transportTime(clock: Double, position: Double, duration: Double,
+                              seeking: Bool, finished: Bool) -> Double {
+        if finished { return duration }
+        let seconds = seeking || !clock.isFinite ? position : clock
+        return min(duration, max(0, seconds))
+    }
+
     mutating func confirm(_ seconds: Double) {
         confirmed = seconds
     }

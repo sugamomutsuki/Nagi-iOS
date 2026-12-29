@@ -29,6 +29,8 @@ final class PlaybackSession: ObservableObject, Identifiable {
     private var rotationOverride: Bool?
     private var progressToken: Any?
     private var statusToken: NSKeyValueObservation?
+    private var timeControlToken: NSKeyValueObservation?
+    private var systemPlayback: SystemPlayback?
     private var observers: [NSObjectProtocol] = []
     private var loader: Task<Void, Never>?
     private var seekWorker: Task<Void, Never>?
@@ -111,6 +113,9 @@ final class PlaybackSession: ObservableObject, Identifiable {
         progressToken = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 15), queue: .main) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
+        timeControlToken = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in self?.syncSystemPlayback() }
+        }
         open(movie)
     }
 
@@ -155,6 +160,8 @@ final class PlaybackSession: ObservableObject, Identifiable {
                         self.fail(item.error?.localizedDescription ?? "无法解码这部影片。")
                     } else if item.status == .readyToPlay && !self.ready {
                         self.ready = true
+                        if self.systemPlayback == nil { self.systemPlayback = SystemPlayback(self) }
+                        self.systemPlayback?.load(next, duration: self.duration)
                         if resume > 0 && resume < self.duration {
                             self.seek(resume, kind: .automatic)
                         } else {
@@ -171,6 +178,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
     private func fail(_ text: String) {
         persist()
         ready = false
+        systemPlayback = nil
         seekWorker?.cancel()
         seekWorker = nil
         progress.pending = nil
@@ -194,7 +202,19 @@ final class PlaybackSession: ObservableObject, Identifiable {
         }
     }
 
+    private var transportTime: Double {
+        PlaybackProgress.transportTime(clock: player.currentTime().seconds, position: position, duration: duration,
+                                       seeking: seekWorker != nil || scrubbing, finished: finished)
+    }
+
+    private func syncSystemPlayback() {
+        guard sessionActive, ready, let systemPlayback, seekWorker == nil, !scrubbing else { return }
+        let moving = playing && player.timeControlStatus == .playing
+        systemPlayback.update(elapsed: transportTime, rate: moving ? player.rate : 0, defaultRate: Float(rate))
+    }
+
     private func applyRate() {
+        defer { syncSystemPlayback() }
         guard sessionActive, !waitingForPresentation, ready, !scrubbing, seekWorker == nil, playing else { return }
         do {
             try AVAudioSession.sharedInstance().setActive(true)
@@ -204,6 +224,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
         }
         guard playing else { return }
         player.playImmediately(atRate: Float(speed))
+        systemPlayback?.activate(foreground: scenePhase == .active)
         UIApplication.shared.isIdleTimerDisabled = true
     }
 
@@ -215,13 +236,18 @@ final class PlaybackSession: ObservableObject, Identifiable {
         if ready, !scrubbing, seekWorker == nil, position >= duration,
            progress.confirmed == duration { finished = true }
         persist()
+        syncSystemPlayback()
     }
 
     func toggle() {
-        guard ready, scenePhase == .active else { return }
-        if playing { pause(); return }
+        guard sessionActive, ready else { return }
+        if playing { pause() } else { play() }
+    }
+
+    func play() {
+        guard sessionActive, ready, !playing else { return }
         playing = true
-        if seekWorker == nil, !scrubbing, finished || position >= duration {
+        if seekWorker == nil, !scrubbing, finished || transportTime >= duration {
             seek(0, kind: .automatic)
         } else {
             applyRate()
@@ -250,9 +276,17 @@ final class PlaybackSession: ObservableObject, Identifiable {
     }
 
     func skip(_ seconds: Double) {
-        guard ready, !scrubbing, seconds.isFinite else { return }
-        let target = min(duration, max(0, position + seconds))
-        guard target != position else { return }
+        guard sessionActive, ready, !scrubbing, seconds.isFinite else { return }
+        let start = transportTime
+        let target = min(duration, max(0, start + seconds))
+        guard target != start else { return }
+        seek(target, kind: .manual)
+    }
+
+    func seekFromSystem(to seconds: Double) {
+        guard sessionActive, ready, !scrubbing, seconds.isFinite else { return }
+        let target = min(duration, max(0, seconds))
+        guard target != transportTime else { return }
         seek(target, kind: .manual)
     }
 
@@ -346,6 +380,10 @@ final class PlaybackSession: ObservableObject, Identifiable {
         if phase == .active {
             // Read the running clock without restarting a paused player or seeking.
             tick()
+            syncSystemPlayback()
+            if playing, player.timeControlStatus == .playing {
+                systemPlayback?.activate(foreground: true)
+            }
         } else {
             // System overlays can cancel touches without delivering their end events.
             finishScrubIfNeeded()
@@ -358,6 +396,8 @@ final class PlaybackSession: ObservableObject, Identifiable {
         guard sessionActive else { return }
         sessionActive = false
         scenePhase = .active
+        timeControlToken = nil
+        systemPlayback = nil
         pause()
         ready = false
         loader?.cancel()

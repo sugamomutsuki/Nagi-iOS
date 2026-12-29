@@ -43,14 +43,33 @@ private struct SourceAnchor: UIViewRepresentable {
     }
 }
 
+extension Movie {
+    var posterIdentity: String {
+        "\(storageID)|\(size)|\(modified.timeIntervalSinceReferenceDate)"
+    }
+
+    // Give the system the same revision-specific key as the poster cache, without a path.
+    var posterCacheKey: String { PosterCache.key(for: posterIdentity) }
+
+    func posterArtwork(fitting size: CGSize) async throws -> CGImage {
+        guard let image = await PosterCache.shared.fetch(url, identity: posterIdentity)?.image,
+              let original = image.cgImage else { throw CocoaError(.fileReadCorruptFile) }
+        try Task.checkCancellation()
+        if size.width > 0, size.height > 0,
+           size.width < image.size.width || size.height < image.size.height,
+           let thumbnail = image.preparingThumbnail(of: size)?.cgImage {
+            return thumbnail
+        }
+        return original
+    }
+}
+
 struct VideoPoster: View {
     let movie: Movie
     let source: MovieSource
     @State private var poster: PosterFrame?
 
-    private var identity: String {
-        "\(movie.storageID)|\(movie.size)|\(movie.modified.timeIntervalSinceReferenceDate)"
-    }
+    private var identity: String { movie.posterIdentity }
 
     var body: some View {
         GeometryReader { geometry in
@@ -124,10 +143,14 @@ private actor PosterCache {
         memory.totalCostLimit = 32 * 1024 * 1024
     }
 
+    static func key(for identity: String) -> String {
+        SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
     func fetch(_ url: URL, identity: String) async -> PosterFrame? {
         if let cached = memory.object(forKey: identity as NSString) { return cached }
         guard !Task.isCancelled else { return nil }
-        let name = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+        let name = Self.key(for: identity)
         let file = directory.appending(path: name)
         if let data = try? Data(contentsOf: file),
            let record = try? PropertyListDecoder().decode(Record.self, from: data),

@@ -38,6 +38,7 @@ final class MovieCanvas: UIView {
     private let farEdge = CALayer()
     private let falloff = CAGradientLayer()
     private var ambient = false
+    private var active = UIApplication.shared.applicationState == .active
     private var itemObservation: NSKeyValueObservation?
     private var sizeObservation: NSKeyValueObservation?
     private weak var observedItem: AVPlayerItem?
@@ -46,7 +47,7 @@ final class MovieCanvas: UIView {
     private var orientationTask: Task<Void, Never>?
     private var pausedSample: Task<Void, Never>?
     private var orientation = CGAffineTransform.identity
-    private var rendering = false
+    private var renderTask: Task<Void, Never>?
     private var lastFrame: CFTimeInterval = 0
 
     override init(frame: CGRect) {
@@ -72,7 +73,8 @@ final class MovieCanvas: UIView {
         }
         video.videoGravity = .resizeAspect
         layer.addSublayer(video)
-        for notification in [UIApplication.didEnterBackgroundNotification, UIApplication.didBecomeActiveNotification] {
+        for notification in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification,
+                             UIApplication.didBecomeActiveNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(activityChanged(_:)),
                                                    name: notification, object: nil)
         }
@@ -156,17 +158,33 @@ final class MovieCanvas: UIView {
     }
 
     @objc private func activityChanged(_ notification: Notification) {
+        active = notification.name == UIApplication.didBecomeActiveNotification
         refreshVisibility()
     }
 
     private func refreshVisibility() {
-        let hasBars = bounds.width - video.frame.width > 1 || bounds.height - video.frame.height > 1
-        guard ambient, hasBars, window != nil, UIApplication.shared.applicationState == .active,
-              let player = video.player, let item = observedItem, item === player.currentItem else {
+        guard ambient, let player = video.player, let item = observedItem, item === player.currentItem else {
             stopSampling()
             return
         }
-        guard output == nil else { return }
+        // Keep the output attached to this item across app switches and transient
+        // layout changes. Only the work that consumes frames follows visibility.
+        let hasBars = bounds.width - video.frame.width > 1 || bounds.height - video.frame.height > 1
+        guard active, window != nil, !bounds.isEmpty, hasBars else {
+            suspendSampling()
+            return
+        }
+        guard timeObserver == nil else { return }
+        if output == nil { attachOutput(to: item) }
+        // The media clock stops while paused, unlike a display link running at screen refresh rate.
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 6),
+                                                       queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.requestSample() }
+        }
+        requestSample()
+    }
+
+    private func attachOutput(to item: AVPlayerItem) {
         let tap = AVPlayerItemVideoOutput(pixelBufferAttributes: CVPixelBufferAttributes())
         tap.suppressesPlayerRendering = false
         item.add(tap)
@@ -179,25 +197,25 @@ final class MovieCanvas: UIView {
             self.orientationTask = nil
             self.requestSample()
         }
-        // The media clock stops while paused, unlike a display link running at screen refresh rate.
-        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 6),
-                                                       queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.requestSample() }
-        }
+    }
+
+    private func suspendSampling() {
+        if let timeObserver { video.player?.removeTimeObserver(timeObserver) }
+        timeObserver = nil
+        pausedSample?.cancel()
+        pausedSample = nil
+        renderTask?.cancel()
+        renderTask = nil
+        lastFrame = 0
     }
 
     private func stopSampling() {
-        if let timeObserver { video.player?.removeTimeObserver(timeObserver) }
-        timeObserver = nil
+        suspendSampling()
         orientationTask?.cancel()
         orientationTask = nil
-        pausedSample?.cancel()
-        pausedSample = nil
         if let output { observedItem?.remove(output) }
         output = nil
-        rendering = false
         orientation = .identity
-        lastFrame = 0
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for edge in [nearEdge, farEdge] {
@@ -208,7 +226,7 @@ final class MovieCanvas: UIView {
     }
 
     private func requestSample() {
-        guard output != nil, orientationTask == nil else { return }
+        guard timeObserver != nil, orientationTask == nil else { return }
         // Coalesce time jumps while scrubbing. AVPlayerLayer still updates on every completed seek.
         pausedSample?.cancel()
         if video.player?.rate == 0 {
@@ -223,7 +241,7 @@ final class MovieCanvas: UIView {
     }
 
     private func sample(paused: Bool) {
-        guard !rendering, let tap = output, let item = observedItem,
+        guard timeObserver != nil, renderTask == nil, let tap = output, let item = observedItem,
               item === video.player?.currentItem, !bounds.isEmpty else { return }
         let now = CACurrentMediaTime()
         let interval = ProcessInfo.processInfo.isLowPowerModeEnabled ? 0.45 : 0.14
@@ -233,28 +251,31 @@ final class MovieCanvas: UIView {
         let newFrame = tap.hasNewPixelBuffer(forItemTime: time)
             ? tap.pixelBufferAndDisplayTime(forItemTime: time).pixelBuffer : nil
         guard let pixels = newFrame ?? (paused ? video.displayedReadOnlyPixelBuffer() : nil) else { return }
-        rendering = true
         lastFrame = now
         let transform = orientation
-        Task { [weak self, weak tap] in
-            let image = await Task.detached(priority: .utility) {
-                AmbientImage.render(pixels, transform: transform)
-            }.value
-            guard let self, let tap, self.output === tap else { return }
-            self.rendering = false
-            guard let image else { return }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            for edge in [self.nearEdge, self.farEdge] {
-                let transition = CATransition()
-                transition.type = .fade
-                transition.duration = max(0.18, interval)
-                transition.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                edge.add(transition, forKey: "colorFade")
-                edge.contents = image
-            }
-            CATransaction.commit()
+        renderTask = Task.detached(priority: .utility) { [weak self] in
+            guard !Task.isCancelled else { return }
+            let image = AmbientImage.render(pixels, transform: transform)
+            await self?.displayAmbientImage(image, interval: interval)
         }
+    }
+
+    private func displayAmbientImage(_ image: CGImage?, interval: CFTimeInterval) {
+        // A cancelled render can finish after foregrounding with the very same output.
+        guard !Task.isCancelled else { return }
+        renderTask = nil
+        guard let image, let item = observedItem, item === video.player?.currentItem else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for edge in [nearEdge, farEdge] {
+            let transition = CATransition()
+            transition.type = .fade
+            transition.duration = max(0.18, interval)
+            transition.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            edge.add(transition, forKey: "colorFade")
+            edge.contents = image
+        }
+        CATransaction.commit()
     }
 }
 

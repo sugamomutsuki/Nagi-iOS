@@ -60,8 +60,8 @@ info="$app/Info.plist"
 plutil -lint "$info"
 property() { /usr/libexec/PlistBuddy -c "Print :$1" "$info"; }
 [[ "$(property CFBundleIdentifier)" == org.nagiplayer.ios ]] || fail "Bundle identifier mismatch"
-[[ "$(property CFBundleShortVersionString)" == 1.1.18 ]] || fail "Version mismatch"
-[[ "$(property CFBundleVersion)" == 21 ]] || fail "Build number mismatch"
+[[ "$(property CFBundleShortVersionString)" == 1.1.19 ]] || fail "Version mismatch"
+[[ "$(property CFBundleVersion)" == 22 ]] || fail "Build number mismatch"
 [[ "$(property UIBackgroundModes:0)" == audio ]] || fail "Background audio is disabled"
 [[ "$(property UIFileSharingEnabled)" == true ]] || fail "Files sharing is disabled"
 [[ "$(property LSSupportsOpeningDocumentsInPlace)" == true ]] || fail "Open-in-place support is disabled"
@@ -71,14 +71,14 @@ done
 [[ "$(property DTPlatformName)" == iphoneos ]] || fail "Incorrect platform"
 [[ "$(property CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName)" == AppIcon ]] || fail "Missing AppIcon in Info.plist"
 xcrun lipo "$app/Nagi" -verify_arch arm64
-echo "Verified org.nagiplayer.ios 1.1.18, arm64, AppIcon, background audio, Files sharing, open in place"
+echo "Verified org.nagiplayer.ios 1.1.19, arm64, AppIcon, background audio, Files sharing, open in place"
 if xcrun assetutil --info "$app/Assets.car" > "$tmp/assets.json"; then
   grep -E '"(Name|AssetType)"' "$tmp/assets.json" | sed -n '1,25p' || true
 fi
 
 mkdir -p "$tmp/Payload" output
 ditto --norsrc --noextattr --noqtn "$app" "$tmp/Payload/Nagi.app"
-ipa="output/Nagi-1.1.18-unsigned.ipa"
+ipa="output/Nagi-1.1.19-unsigned.ipa"
 (cd "$tmp" && /usr/bin/zip -qry Nagi.ipa Payload)
 unzip -tq "$tmp/Nagi.ipa"
 mv "$tmp/Nagi.ipa" "$ipa"

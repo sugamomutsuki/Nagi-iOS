@@ -38,6 +38,17 @@ struct SeekChecks {
         precondition(progress.confirmed == 90 && progress.checkpoint() == nil)
         progress.confirm(0.5)
         precondition(progress.checkpoint(periodic: true) == 0.5)
+        // The UI last displayed 12s, but AVPlayer has reached 46s in the background.
+        func time(_ clock: Double, display: Double = 12, seeking: Bool = false, finished: Bool = false) -> Double {
+            PlaybackProgress.transportTime(clock: clock, position: display, duration: 90,
+                                           seeking: seeking, finished: finished)
+        }
+        precondition(time(46) == 46)
+        precondition(time(46, display: 56, seeking: true) == 56)
+        precondition(time(46, display: 36, seeking: true) == 36)
+        precondition(time(.nan) == 12 && time(.infinity) == 12)
+        precondition(time(-0.1) == 0 && time(90.1) == 90 && time(0, finished: true) == 90)
+        print("PASS • Background clock, pending skip targets and playback boundaries")
         print("PASS • Confirmed playback, queued seeks, preview, failure, resume and replay")
     }
 }
