@@ -71,7 +71,9 @@ done
 [[ "$(property DTPlatformName)" == iphoneos ]] || fail "Incorrect platform"
 [[ "$(property CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName)" == AppIcon ]] || fail "Missing AppIcon in Info.plist"
 xcrun lipo "$app/Nagi" -verify_arch arm64
-echo "Verified org.nagiplayer.ios 1.1.19, arm64, AppIcon, background audio, Files sharing, open in place"
+xcrun otool -L "$app/Nagi" > "$tmp/libraries.txt"
+grep -Fq 'NowPlaying.framework/' "$tmp/libraries.txt" || fail "Missing system Now Playing framework"
+echo "Verified org.nagiplayer.ios 1.1.19, arm64, AppIcon, Now Playing, background audio, Files sharing, open in place"
 if xcrun assetutil --info "$app/Assets.car" > "$tmp/assets.json"; then
   grep -E '"(Name|AssetType)"' "$tmp/assets.json" | sed -n '1,25p' || true
 fi
