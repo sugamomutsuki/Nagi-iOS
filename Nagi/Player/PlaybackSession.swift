@@ -34,22 +34,8 @@ final class PlaybackSession: ObservableObject, Identifiable {
     private var seekWorker: Task<Void, Never>?
     private var progress = PlaybackProgress()
     private var sessionActive = false
-    private var sceneIsActive = true
-    private var resumeOutputs: Set<String>?
+    private var scenePhase: ScenePhase = .active
     private var messageTimer: Task<Void, Never>?
-
-    #if DEBUG && targetEnvironment(simulator)
-    var simulatedOutputIDs: Set<String>?
-    #endif
-
-    private var outputIDs: Set<String> {
-        #if DEBUG && targetEnvironment(simulator)
-        if let simulatedOutputIDs { return simulatedOutputIDs }
-        #endif
-        return Set(AVAudioSession.sharedInstance().currentRoute.outputs.map {
-            $0.portType.rawValue + ":" + $0.uid
-        })
-    }
 
     init(_ movie: Movie, queue: [Movie], library: VideoLibrary, source: MovieSource? = nil) {
         self.source = source
@@ -62,6 +48,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
         // Start the scene request while AVFoundation loads the playback item.
         landscape = Self.wantsLandscape(wide: poster.map { $0.size.width > $0.size.height } ?? false)
         player.actionAtItemEnd = .pause
+        player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
     }
 
     var mode: EndMode {
@@ -110,8 +97,8 @@ final class PlaybackSession: ObservableObject, Identifiable {
                 self.fail("播放中断。请检查视频文件是否完整。")
             }
         })
-        // A real audio interruption cancels any pending scene-based resume.
-        // We remove this observer before deactivating the session ourselves.
+        // Losing the audio session is different from opening Control Center.
+        // A real interruption or a lost output stays paused until the user plays.
         observers.append(center.addObserver(forName: AVAudioSession.didBecomeInactiveNotification, object: audio, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.pause() }
         })
@@ -197,39 +184,30 @@ final class PlaybackSession: ObservableObject, Identifiable {
         let now = player.currentTime().seconds
         guard now.isFinite else { return }
         let previous = position
-        position = min(duration, max(0, now))
+        let current = min(duration, max(0, now))
+        // Keep saving progress without redrawing the hidden timeline and subtitles.
+        if scenePhase != .background { position = current }
         // A paused clock can still point at an intermediate preview after a failed seek.
-        if playing, position > previous, player.timeControlStatus == .playing {
-            progress.confirm(position)
+        if playing, current > previous, player.timeControlStatus == .playing {
+            progress.confirm(current)
             persist(periodic: true)
         }
     }
 
     private func applyRate() {
-        guard sessionActive, !waitingForPresentation, sceneIsActive, ready, !scrubbing, seekWorker == nil, playing else { return }
-        let expected = resumeOutputs
+        guard sessionActive, !waitingForPresentation, ready, !scrubbing, seekWorker == nil, playing else { return }
         do {
             try AVAudioSession.sharedInstance().setActive(true)
         } catch {
-            if expected != nil { pause(); return }
+            pause()
+            return
         }
-        // A pending load/seek or activating the audio session can change the route
-        // after the scene becomes active. Check again just before playback.
         guard playing else { return }
-        if let expected {
-            guard expected == outputIDs else { pause(); return }
-            resumeOutputs = nil
-        }
         player.playImmediately(atRate: Float(speed))
         UIApplication.shared.isIdleTimerDisabled = true
     }
 
     func pause() {
-        resumeOutputs = nil
-        suspendPlayback()
-    }
-
-    private func suspendPlayback() {
         playing = false
         holding = false
         player.pause()
@@ -240,7 +218,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
     }
 
     func toggle() {
-        guard ready, sceneIsActive else { return }
+        guard ready, scenePhase == .active else { return }
         if playing { pause(); return }
         playing = true
         if seekWorker == nil, !scrubbing, finished || position >= duration {
@@ -363,30 +341,23 @@ final class PlaybackSession: ObservableObject, Identifiable {
     }
 
     func updateScenePhase(_ phase: ScenePhase) {
-        // Control Center and Notification Center can leave the scene inactive
-        // without backgrounding it. Treat both phases as one continuous pause.
-        let active = phase == .active
-        guard sessionActive, active != sceneIsActive else { return }
-        sceneIsActive = active
-        if !active {
-            // Keep the original route if a previous resume is still waiting on a seek.
-            resumeOutputs = playing && !finished ? (resumeOutputs ?? outputIDs) : nil
+        guard sessionActive, phase != scenePhase else { return }
+        scenePhase = phase
+        if phase == .active {
+            // Read the running clock without restarting a paused player or seeking.
+            tick()
+        } else {
+            // System overlays can cancel touches without delivering their end events.
             finishScrubIfNeeded()
-            suspendPlayback()
-            return
+            hold(false)
+            if phase == .background { persist() }
         }
-
-        // Route notifications may be missed while the process is suspended.
-        guard !finished, errorText == nil, let expected = resumeOutputs,
-              !expected.isEmpty, expected == outputIDs else { resumeOutputs = nil; return }
-        playing = true
-        applyRate()
     }
 
     func stop() {
         guard sessionActive else { return }
         sessionActive = false
-        sceneIsActive = true
+        scenePhase = .active
         pause()
         ready = false
         loader?.cancel()

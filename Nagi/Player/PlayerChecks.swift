@@ -146,60 +146,61 @@ private func checkLoadWithoutResume(_ movie: Movie, library: VideoLibrary) async
 }
 
 @MainActor
-private func checkAudioResume(_ player: PlaybackSession) async throws {
-    player.simulatedOutputIDs = ["headphones"]
-    defer { player.simulatedOutputIDs = nil }
+private func checkBackgroundPlayback(_ player: PlaybackSession) async throws {
+    guard player.player.audiovisualBackgroundPlaybackPolicy == .continuesIfPossible else {
+        throw CheckError("AVPlayer background playback policy is missing")
+    }
     player.updateScenePhase(.inactive)
     player.updateScenePhase(.active)
-    guard !player.playing, player.player.rate == 0 else { throw CheckError("Overlay resumed a manually paused movie") }
     player.updateScenePhase(.background)
     player.updateScenePhase(.active)
-    guard !player.playing else { throw CheckError("Paused movie resumed after foreground") }
+    guard !player.playing, player.player.rate == 0 else { throw CheckError("Resumed a manually paused movie") }
 
-    // A pull-down may be dismissed without ever entering the background.
     player.toggle()
     try await waitFor("Movie did not start before opening overlay") { player.player.rate > 0 }
+    let start = player.player.currentTime().seconds
     player.updateScenePhase(.inactive)
-    guard !player.playing, player.player.rate == 0 else { throw CheckError("Overlay did not pause AVPlayer") }
     player.updateScenePhase(.inactive)
+    guard player.playing, player.player.rate == Float(player.rate) else { throw CheckError("Overlay paused AVPlayer") }
+    try await waitFor("Overlay stopped the media clock") { player.player.currentTime().seconds > start }
     player.updateScenePhase(.active)
-    try await waitFor("Dismissing overlay did not restore playback") {
-        player.playing && player.player.rate == Float(player.rate)
-    }
+    guard player.playing, player.player.rate == Float(player.rate) else { throw CheckError("Closing overlay changed rate") }
 
-    // Leaving the app via the overlay must not overwrite the initial play state.
+    // A cancelled touch must not carry a temporary speed or an unfinished seek into the background.
+    guard player.hold(true) else { throw CheckError("Could not start temporary speed") }
+    player.updateScenePhase(.inactive)
+    guard !player.holding, player.player.rate == Float(player.rate) else { throw CheckError("Held speed stuck") }
+    player.updateScenePhase(.active)
+    player.scrub(to: 0.25, ended: false)
+    let target = player.position
     player.updateScenePhase(.inactive)
     player.updateScenePhase(.background)
+    try await waitFor("Seek did not finish during background playback") {
+        !player.scrubbing && player.playing && player.player.rate > 0 && player.player.currentTime().seconds > target
+    }
     player.updateScenePhase(.inactive)
-    guard !player.playing, player.player.rate == 0 else { throw CheckError("Resumed before becoming active") }
     player.updateScenePhase(.active)
-    guard player.playing else { throw CheckError("Matching output did not resume") }
+    guard player.playing, abs(player.position - player.player.currentTime().seconds) < 0.2 else {
+        throw CheckError("Foreground position was out of sync")
+    }
     player.updateScenePhase(.inactive)
     player.pause()
     player.updateScenePhase(.active)
-    guard !player.playing else { throw CheckError("Explicit pause during overlay was ignored") }
+    guard !player.playing, player.player.rate == 0 else { throw CheckError("Explicit pause during overlay was ignored") }
 
-    player.toggle()
-    player.updateScenePhase(.background)
-    player.simulatedOutputIDs = ["speaker"]
-    player.updateScenePhase(.active)
-    guard !player.playing else { throw CheckError("Resumed through speaker after route change") }
-
-    // Even if the original headphones have reconnected, the prior disconnection
-    // or interruption must invalidate automatic resume.
-    player.simulatedOutputIDs = ["headphones"]
     let audio = AVAudioSession.sharedInstance()
     player.toggle()
-    player.updateScenePhase(.inactive)
+    player.updateScenePhase(.background)
+    guard player.playing, player.player.rate > 0 else { throw CheckError("Background paused AVPlayer") }
     NotificationCenter.default.post(name: AVAudioSession.routeChangeNotification, object: audio,
         userInfo: [AVAudioSessionRouteChangeReasonKey: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue])
     player.updateScenePhase(.active)
-    guard !player.playing else { throw CheckError("Resumed after disconnection") }
+    guard !player.playing, player.player.rate == 0 else { throw CheckError("Resumed after disconnection") }
     player.toggle()
     player.updateScenePhase(.inactive)
     NotificationCenter.default.post(name: AVAudioSession.didBecomeInactiveNotification, object: audio)
     player.updateScenePhase(.active)
-    guard !player.playing else { throw CheckError("Resumed after interruption") }
+    guard !player.playing, player.player.rate == 0 else { throw CheckError("Resumed after interruption") }
 }
 
 @MainActor
@@ -582,7 +583,7 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         ProbeScreen.requests.send(.close)
         try await checkSnapshotFeedback(player)
         guard abs(VideoLibrary().resumeTime(for: one) - 4) < 0.1 else { throw CheckError("History persistence failed") }
-        try await checkAudioResume(player)
+        try await checkBackgroundPlayback(player)
         let shortDelay = try await checkControlHiding(player)
         guard !player.hold(true), !player.holding else { throw CheckError("Hold while paused") }
         player.toggle()
@@ -635,7 +636,7 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         try await capture(name: "home-return")
         try checkNavigation("home-return")
         try await checkClearFeedback(library, movie: home)
-        signal("probe","PASS • controls auto-hide options (2s observed: \(shortDelay)), pause, menu, never, manual toggle, grid playback, portrait return after queue and grid, clear history persistence and haptic gating, shared clock and symbols, inactive scene pause and resume, manual pause, audio route changes, interruptions, nested mounts, autoplay resume, end clamp, native scene rotation=\(nativeRotation), isolated search, feedback gating, selection, subtitle detents, shutter and save failure, relative seek, seek bursts and reversal, temporary rate transitions, subtitle parsing, matching, bilingual display, offset, memory, manual import, original and subtitled PNG, home contents, media metadata, UIKit picker configuration and callbacks, Documents discovery and refresh, local identity, duplicate prevention, bookmark restore, unmount, search, history, playback, orientation, seek preview, speed, loop, next, stop")
+        signal("probe","PASS • controls auto-hide options (2s observed: \(shortDelay)), pause, menu, never, manual toggle, grid playback, portrait return after queue and grid, clear history persistence and haptic gating, shared clock and symbols, overlay and background playback, manual pause, audio route changes, interruptions, nested mounts, autoplay resume, end clamp, native scene rotation=\(nativeRotation), isolated search, feedback gating, selection, subtitle detents, shutter and save failure, relative seek, seek bursts and reversal, temporary rate transitions, subtitle parsing, matching, bilingual display, offset, memory, manual import, original and subtitled PNG, home contents, media metadata, UIKit picker configuration and callbacks, Documents discovery and refresh, local identity, duplicate prevention, bookmark restore, unmount, search, history, playback, orientation, seek preview, speed, loop, next, stop")
     } catch {
         signal("probe","FAIL • " + error.localizedDescription + " " + String(describing: error))
     }
