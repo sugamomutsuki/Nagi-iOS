@@ -97,8 +97,8 @@ xcrun simctl launch "$udid" "$bundle" -NagiProbe
 # The single deadline also bounds a stuck view or missing response.
 deadline=$((SECONDS+300))
 panels=(library information recent settings search search-results after-results search-unfocused search-idle
-        after-search recent-return library-return player captions subtitle-settings speed options
-        queue-return home-player home-return)
+        after-search recent-return library-return player playlist speed options
+        queue-return home-player single-playlist home-return)
 while (( SECONDS < deadline )); do
   for panel in "${panels[@]}"; do
     marker="$documents/capture-$panel.txt"

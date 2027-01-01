@@ -153,7 +153,6 @@ struct SettingsView: View {
             }
             Section {
                 LabeledContent("Nagi", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
-                    .modifier(SubtitleCopyCleanup())
             } footer: {
                 Text("视频在原文件夹中播放。截图直接保存到相册，播放记录仅保存在本机。")
             }

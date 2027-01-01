@@ -1,6 +1,7 @@
 /// How the movie was opened, independent of subsequent playback mode changes.
 enum MovieOpening: Equatable {
     case manual
+    case playlist
     case autoAdvance(allowResume: Bool)
 
     var showsLoadingIndicator: Bool { self == .manual }

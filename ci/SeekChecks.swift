@@ -25,12 +25,14 @@ struct SeekChecks {
 
         let manual = MovieOpening.manual
         precondition(manual.showsLoadingIndicator && manual.ambientFadeDuration == nil && manual.allowResume)
+        let playlist = MovieOpening.playlist
+        precondition(playlist.allowResume && !playlist.showsLoadingIndicator && playlist.ambientFadeDuration == 1)
         for resume in [true, false] {
             let advance = MovieOpening.autoAdvance(allowResume: resume)
             precondition(!advance.showsLoadingIndicator && advance.ambientFadeDuration == 1)
             precondition(advance.allowResume == resume)
         }
-        print("PASS • Manual loading indicator and one-second ambient fade on advance and wrap")
+        print("PASS • Initial loading, playlist selection, automatic advance and wrap presentation")
     }
 
     static func main() {

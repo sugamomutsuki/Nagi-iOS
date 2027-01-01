@@ -31,17 +31,24 @@ struct HistoryChecks {
         }
 
         let initial = VideoLibrary(historyURL: url)
-        precondition(!initial.hasHistory && initial.notice == nil && initial.subtitleInventory() == nil)
-        try await checkImports(root: root, movie: a)
+        precondition(!initial.hasHistory && initial.notice == nil)
         initial.record(a, position: 3, duration: 10, finished: false)
         initial.record(b, position: 1, duration: 10, finished: false)
         try await waitFor { saved()?.count == 2 }
         let original = try Data(contentsOf: url)
-        guard var malformed = try JSONSerialization.jsonObject(with: original) as? [String: Any] else {
+        guard var records = try JSONSerialization.jsonObject(with: original) as? [String: [String: Any]] else {
             fatalError("Expected a playback history dictionary")
         }
-        malformed["invalid"] = ["position": "bad"]
-        let damaged = try JSONSerialization.data(withJSONObject: malformed)
+        // Version 1.1.21 persisted both populated and empty migration arrays.
+        records[a.id]?["legacySubtitleIDs"] = [a.id]
+        records[b.id]?["legacySubtitleIDs"] = [String]()
+        try JSONSerialization.data(withJSONObject: records).write(to: url)
+        let upgraded = VideoLibrary(historyURL: url)
+        precondition(upgraded.notice == nil && upgraded.resumeTime(for: a) == 3 && upgraded.resumeTime(for: b) == 1)
+        print("PASS • Playback history compatibility with 1.1.21")
+
+        records["invalid"] = ["position": "bad"]
+        let damaged = try JSONSerialization.data(withJSONObject: records)
         try damaged.write(to: url)
         let library = VideoLibrary(historyURL: url)
         precondition(library.resumeTime(for: a) == 3 && library.resumeTime(for: b) == 1 && library.notice != nil)
@@ -88,65 +95,5 @@ struct HistoryChecks {
         let filesAfterRecovery = try files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
         precondition(filesAfterRecovery.contains { (try? Data(contentsOf: $0)) == truncated })
         print("PASS • Playback history recovery, clear failure, retry and concurrent progress")
-    }
-
-    private static func checkImports(root: URL, movie: Movie) async throws {
-        let manager = FileManager.default
-        let base = root.appendingPathComponent("Subtitles", isDirectory: true)
-        let replaced = Movie(id: movie.id, url: movie.url, size: movie.size + 1, modified: movie.modified,
-                             rootID: movie.rootID, parentID: movie.parentID)
-        let old = SubtitleFiles.key(for: movie)
-        let current = SubtitleFiles.key(for: replaced)
-        let original = root.appendingPathComponent("source.srt")
-        try Data("origin".utf8).write(to: original)
-        func store(_ key: String) throws -> URL {
-            let parent = base.appendingPathComponent(key, isDirectory: true)
-            try manager.createDirectory(at: parent, withIntermediateDirectories: true)
-            let url = parent.appendingPathComponent("copy.srt")
-            try manager.copyItem(at: original, to: url)
-            return url
-        }
-        let stale = try store(old)
-        let live = try store(current)
-        let legacy = try store(SubtitleFiles.digest(movie.id))
-        let unrelated = try store("other")
-        let alias = stale.deletingLastPathComponent().appendingPathComponent("linked.srt")
-        try manager.createSymbolicLink(at: alias, withDestinationURL: original)
-        let linkedFolder = base.appendingPathComponent(SubtitleFiles.digest("link"))
-        try manager.createSymbolicLink(at: linkedFolder, withDestinationURL: root)
-        let result = try await SubtitleFiles.unmatched(for: [replaced], in: base)
-        precondition(result.count == 1, "Expected one stale copy, found \(result.map { $0.url.path })")
-        precondition(result[0].url == stale, "Wrong subtitle copy: \(result[0].url) vs \(stale)")
-        for invalid in [live, original, alias, linkedFolder.appendingPathComponent("source.srt")] {
-            let key = invalid == live ? old : invalid.deletingLastPathComponent().lastPathComponent
-            do {
-                try SubtitleFiles.removeImport(invalid, key: key, in: base)
-                preconditionFailure("Removed a file outside the selected subtitle folder")
-            } catch {}
-        }
-        try Data("changed".utf8).write(to: stale)
-        do {
-            try SubtitleFiles.removeImport(stale, key: old, matching: result[0], in: base)
-            preconditionFailure("Removed a file changed after preview")
-        } catch {}
-        let latest = try await SubtitleFiles.unmatched(for: [replaced], in: base)
-        precondition(latest.count == 1 && latest[0].url == stale)
-        try SubtitleFiles.removeImport(stale, key: old, matching: latest[0], in: base)
-        precondition(!manager.fileExists(atPath: stale.path))
-        for kept in [original, live, legacy, alias, unrelated] {
-            precondition(manager.fileExists(atPath: kept.path))
-        }
-        let afterRemoval = try await SubtitleFiles.unmatched(for: [replaced], in: base)
-        precondition(afterRemoval.isEmpty)
-        // The player can remove its own selected copy without affecting the
-        // same file name in a different movie's folder or the supplied source.
-        let other = try store(SubtitleFiles.digest("other-movie"))
-        try SubtitleFiles.removeImport(live, key: current, in: base)
-        precondition(!manager.fileExists(atPath: live.path))
-        for kept in [original, other, legacy] {
-            let data = try Data(contentsOf: kept)
-            precondition(data == Data("origin".utf8))
-        }
-        print("PASS • Subtitle copy isolation, movie replacement, link safety and explicit removal")
     }
 }

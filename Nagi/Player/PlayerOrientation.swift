@@ -155,7 +155,7 @@ struct PlayerViewport<Content: View>: View {
             } catch { /* Superseded by a new orientation, scene phase or dismissal. */ }
         }
         .onDisappear {
-            if let window, !session.subtitles.isPickingFile { NagiOrientationDelegate.restorePortrait(in: window) }
+            if let window { NagiOrientationDelegate.restorePortrait(in: window) }
         }
     }
 

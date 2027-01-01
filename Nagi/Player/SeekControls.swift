@@ -27,7 +27,7 @@ final class PlaybackHaptics {
     private var enabled: Bool { UserDefaults.standard.bool(forKey: NagiKeys.haptics) }
 
     enum Signal: Equatable {
-        case selection, landmark, success, shutter, failure
+        case selection, success, shutter, failure
         case temporaryRate(entering: Bool)
     }
 
@@ -42,7 +42,6 @@ final class PlaybackHaptics {
         #endif
         switch signal {
         case .selection: tick.selectionChanged()
-        case .landmark: edge.impactOccurred(intensity: 0.72)
         case .success: notification.notificationOccurred(.success)
         case .shutter: edge.impactOccurred()
         case .failure: notification.notificationOccurred(.error)
@@ -54,7 +53,6 @@ final class PlaybackHaptics {
     }
 
     func selection() { send(.selection) }
-    func landmark() { send(.landmark) }
     func success() { send(.success) }
     func shutter() { send(.shutter) }
     func failure() { send(.failure) }

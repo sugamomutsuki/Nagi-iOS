@@ -6,7 +6,6 @@ import Combine
 final class PlaybackSession: ObservableObject, Identifiable {
     let id = UUID()
     let player = AVPlayer()
-    let subtitles = SubtitleController()
     let queue: [Movie]
     let library: VideoLibrary
     let source: MovieSource?
@@ -120,6 +119,16 @@ final class PlaybackSession: ObservableObject, Identifiable {
         open(movie, via: .manual)
     }
 
+    /// Use the same sorted folder snapshot as auto-advance. Reselecting the
+    /// current movie must not reset its position or resume a paused player.
+    func selectMovie(id: Movie.ID) -> Bool {
+        guard sessionActive, ready, !scrubbing, id != movie.id,
+              let next = queue.first(where: { $0.id == id }) else { return false }
+        persist()
+        open(next, via: .playlist)
+        return true
+    }
+
     private func open(_ next: Movie, via origin: MovieOpening) {
         opening = origin
         loader?.cancel()
@@ -128,7 +137,6 @@ final class PlaybackSession: ObservableObject, Identifiable {
         seekWorker = nil
         progress = PlaybackProgress()
         player.pause()
-        subtitles.detach()
         player.replaceCurrentItem(with: nil)
         movie = next
         errorText = nil
@@ -153,6 +161,10 @@ final class PlaybackSession: ObservableObject, Identifiable {
             }
             guard !Task.isCancelled else { return }
             let item = AVPlayerItem(asset: asset)
+            // Keep the native player from drawing an automatically selected text track.
+            let textOutput = AVPlayerItemLegibleOutput()
+            textOutput.suppressesPlayerRendering = true
+            item.add(textOutput)
             self.duration = metadata.duration
             let shouldResume = origin.allowResume && UserDefaults.standard.bool(forKey: NagiKeys.resume)
             let resume = shouldResume ? self.library.resumeTime(for: next) : 0
@@ -174,7 +186,6 @@ final class PlaybackSession: ObservableObject, Identifiable {
                 }
             }
             self.player.replaceCurrentItem(with: item)
-            self.subtitles.attach(to: item, movie: self.library.subtitleSource(for: next))
         }
     }
 
@@ -196,7 +207,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
         guard now.isFinite else { return }
         let previous = position
         let current = min(duration, max(0, now))
-        // Keep saving progress without redrawing the hidden timeline and subtitles.
+        // Keep saving progress without redrawing the hidden timeline.
         if scenePhase != .background { position = current }
         // A paused clock can still point at an intermediate preview after a failed seek.
         if playing, current > previous, player.timeControlStatus == .playing {
@@ -414,23 +425,21 @@ final class PlaybackSession: ObservableObject, Identifiable {
         progressToken = nil
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers.removeAll()
-        subtitles.detach()
         player.replaceCurrentItem(with: nil)
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     func snapshot(haptics: PlaybackHaptics,
-                  save: @escaping @MainActor (URL, CMTime, SubtitleSnapshot?) async throws -> Void = FrameExporter.savePNG) {
+                  save: @escaping @MainActor (URL, CMTime) async throws -> Void = FrameExporter.savePNG) {
         guard ready, !saving else { return }
         let url = movie.url
         let time = player.currentTime()
-        let caption = subtitles.snapshot(at: time.seconds)
         saving = true
         haptics.shutter()
         Task {
             defer { saving = false }
             do {
-                try await save(url, time, caption)
+                try await save(url, time)
                 toast("PNG 已保存到相册")
             } catch {
                 guard sessionActive else { return }

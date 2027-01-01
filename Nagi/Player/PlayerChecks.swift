@@ -7,7 +7,7 @@ import UIKit
 
 // Only the disposable simulator uses these events to capture the real views.
 enum ProbeScreen {
-    case details(Movie?), recent, settings, search, cancelSearch, library, captions, subtitleSettings, speed, options, close
+    case details(Movie?), recent, settings, search, cancelSearch, library, playlist, speed, options, close
     case searchText(String), focusSearch(Bool), openHomeMovie(String), exitPlayer
     case tapMovie, readControls((Bool) -> Void)
     @MainActor static let requests = PassthroughSubject<ProbeScreen, Never>()
@@ -140,8 +140,36 @@ private func checkLoadWithoutResume(_ movie: Movie, library: VideoLibrary) async
     probe.start()
     probe.pause()
     try await waitFor("Opening with resume disabled failed") { probe.ready }
-    guard probe.position == 0, !probe.playing, library.resumeTime(for: movie) == 1.25 else {
+    guard !probe.selectMovie(id: movie.id), probe.position == 0,
+          !probe.playing, library.resumeTime(for: movie) == 1.25 else {
         throw CheckError("Loading without playback destroyed previous progress")
+    }
+}
+
+@MainActor
+private func checkPlaylistSelection(_ player: PlaybackSession, next: Movie) async throws {
+    let first = player.movie
+    let original = player.player.currentItem
+    let bookmark = player.library.resumeTime(for: first)
+    guard let outside = player.library.homeVideos.first,
+          !player.selectMovie(id: first.id), !player.selectMovie(id: outside.id),
+          player.player.currentItem === original, !player.playing else {
+        throw CheckError("Current or out-of-folder selection changed playback")
+    }
+    player.library.record(next, position: 1.75, duration: 8, finished: false)
+    guard player.selectMovie(id: next.id) else { throw CheckError("Could not switch playlist items") }
+    try await waitFor("Playlist selection did not start playing") {
+        player.ready && player.movie.id == next.id && player.player.rate > 0
+    }
+    // Check at startup, before ordinary playback could reach the saved time.
+    guard player.player.currentTime().seconds >= 1.7, player.library.resumeTime(for: first) == bookmark,
+          player.selectMovie(id: first.id) else { throw CheckError("Playlist lost an item or its progress") }
+    try await waitFor("Returning through the playlist did not start playing") {
+        player.ready && player.movie.id == first.id && player.player.rate > 0
+    }
+    player.pause()
+    guard player.player.currentTime().seconds >= bookmark - 0.05 else {
+        throw CheckError("Returning through the playlist lost the resume point")
     }
 }
 
@@ -252,11 +280,10 @@ private func checkTactileFeedback() throws {
     delayBinding.wrappedValue = .never
     haptics.temporaryRate(entering: true)
     haptics.temporaryRate(entering: false)
-    haptics.landmark()
     haptics.success()
     guard mode == .next, delay == .never, events == [.selection, .selection, .temporaryRate(entering: true),
-        .temporaryRate(entering: false), .landmark, .success], checkSubtitleHaptics() else {
-        throw CheckError("Selection, hold or subtitle feedback failed")
+        .temporaryRate(entering: false), .success] else {
+        throw CheckError("Selection or hold feedback failed")
     }
     events.removeAll()
     prefs.set(false, forKey: NagiKeys.haptics)
@@ -264,7 +291,6 @@ private func checkTactileFeedback() throws {
     delayBinding.wrappedValue = .three
     haptics.temporaryRate(entering: true)
     haptics.temporaryRate(entering: false)
-    haptics.landmark()
     haptics.success()
     haptics.shutter()
     haptics.failure()
@@ -410,11 +436,11 @@ private func checkSnapshotFeedback(_ player: PlaybackSession) async throws {
     let haptics = PlaybackHaptics()
     var events: [PlaybackHaptics.Signal] = []
     haptics.observeSignal = { events.append($0) }
-    player.snapshot(haptics: haptics) { _, _, _ in }
-    player.snapshot(haptics: haptics) { _, _, _ in throw CheckError("Duplicate shutter") }
+    player.snapshot(haptics: haptics) { _, _ in }
+    player.snapshot(haptics: haptics) { _, _ in throw CheckError("Duplicate shutter") }
     try await waitFor("Mock screenshot failed") { !player.saving }
     guard events == [.shutter] else { throw CheckError("Expected a single shutter") }
-    player.snapshot(haptics: haptics) { _, _, _ in throw CheckError("Simulated save error") }
+    player.snapshot(haptics: haptics) { _, _ in throw CheckError("Simulated save error") }
     try await waitFor("Mock failure failed") { !player.saving }
     guard events == [.shutter, .shutter, .failure] else { throw CheckError("Save failure feedback missing") }
     player.message = nil
@@ -500,13 +526,11 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         }
         try await capture(name: "library")
         try checkNavigation("library")
-        try await checkSubtitles(SubtitleController(), item: AVPlayerItem(url: one.url), movie: one)
         let time = CMTime(value: 2, timescale: 1)
-        let caption = SubtitleSnapshot(text: "你好\nこんにちは", style: SubtitleStyle())
-        let plain = try await FrameExporter.pngData(url: one.url, time: time)
-        let overlaid = try await FrameExporter.pngData(url: one.url, time: time, caption: caption)
-        guard let frame = UIImage(data: overlaid)?.cgImage, frame.width == 640, frame.height == 360,
-              plain != overlaid else { throw CheckError("Subtitle PNG resolution or overlay failed") }
+        let png = try await FrameExporter.pngData(url: one.url, time: time)
+        guard let frame = UIImage(data: png)?.cgImage, frame.width == 640, frame.height == 360 else {
+            throw CheckError("PNG resolution failed")
+        }
         try await Task.sleep(for: .seconds(1))
         try await capture(.details(one), name: "information")
         ProbeScreen.requests.send(.details(nil))
@@ -576,13 +600,13 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
         try await Task.sleep(for: .milliseconds(900))
         let nativeRotation = beganWide && wentTall && windowIsWide()
         try await capture(name: "player")
-        try await capture(.captions, name: "captions")
-        try await capture(.subtitleSettings, name: "subtitle-settings")
+        try await capture(.playlist, name: "playlist")
         try await capture(.speed, name: "speed")
         try await capture(.options, name: "options")
         ProbeScreen.requests.send(.close)
         try await checkSnapshotFeedback(player)
         guard abs(VideoLibrary().resumeTime(for: one) - 4) < 0.1 else { throw CheckError("History persistence failed") }
+        try await checkPlaylistSelection(player, next: films[1])
         try await checkBackgroundPlayback(player)
         let shortDelay = try await checkControlHiding(player)
         guard !player.hold(true), !player.holding else { throw CheckError("Hold while paused") }
@@ -631,12 +655,14 @@ func runChecks(library: VideoLibrary, present: (PlaybackSession) -> Void) async 
             return asset.url.lastPathComponent == home.url.lastPathComponent && playing.currentTime().seconds > 0
         }
         try await capture(name: "home-player")
+        try await capture(.playlist, name: "single-playlist")
+        ProbeScreen.requests.send(.close)
         guard let playing = movieLayer(in: window)?.player else { throw CheckError("Lost home player") }
         try await checkPlayerExit(playing, in: window)
         try await capture(name: "home-return")
         try checkNavigation("home-return")
         try await checkClearFeedback(library, movie: home)
-        signal("probe","PASS • controls auto-hide options (2s observed: \(shortDelay)), pause, menu, never, manual toggle, grid playback, portrait return after queue and grid, clear history persistence and haptic gating, shared clock and symbols, overlay and background playback, manual pause, audio route changes, interruptions, nested mounts, autoplay resume, end clamp, native scene rotation=\(nativeRotation), isolated search, feedback gating, selection, subtitle detents, shutter and save failure, relative seek, seek bursts and reversal, temporary rate transitions, subtitle parsing, matching, bilingual display, offset, memory, manual import, original and subtitled PNG, home contents, media metadata, UIKit picker configuration and callbacks, Documents discovery and refresh, local identity, duplicate prevention, bookmark restore, unmount, search, history, playback, orientation, seek preview, speed, loop, next, stop")
+        signal("probe","PASS • controls auto-hide options (2s observed: \(shortDelay)), pause, menu, never, manual toggle, grid playback, portrait return after queue and grid, clear history persistence and haptic gating, shared clock and symbols, overlay and background playback, manual pause, audio route changes, interruptions, nested mounts, autoplay resume, end clamp, native scene rotation=\(nativeRotation), isolated search, feedback gating, selection, folder playlist switching and resume, shutter and save failure, relative seek, seek bursts and reversal, temporary rate transitions, original-resolution PNG, home contents, media metadata, UIKit picker configuration and callbacks, Documents discovery and refresh, local identity, duplicate prevention, bookmark restore, unmount, search, history, playback, orientation, seek preview, speed, loop, next, stop")
     } catch {
         signal("probe","FAIL • " + error.localizedDescription + " " + String(describing: error))
     }

@@ -13,11 +13,10 @@ struct Movie: Identifiable, Hashable, Sendable {
     // The navigation ID belongs to an entry in a folder. The storage ID identifies
     // the underlying path independently of which overlapping mount supplied it.
     let storageID: String
-    var migratableSubtitleIDs: [String]
     var name: String { url.deletingPathExtension().lastPathComponent }
 
     init(id: String, url: URL, size: Int64, modified: Date, rootID: String, parentID: String,
-         storageID: String? = nil, migratableSubtitleIDs: [String] = []) {
+         storageID: String? = nil) {
         self.id = id
         self.url = url
         self.size = size
@@ -25,7 +24,6 @@ struct Movie: Identifiable, Hashable, Sendable {
         self.rootID = rootID
         self.parentID = parentID
         self.storageID = storageID ?? id
-        self.migratableSubtitleIDs = migratableSubtitleIDs
     }
 
     static func isVideoURL(_ url: URL) -> Bool {
@@ -42,9 +40,6 @@ struct PlaybackEntry: Codable, Sendable, Equatable {
     let date: Date
     let fileSize: Int64
     let modified: Date
-    // Missing in 1.1.5. An explicit empty array prevents a new film from
-    // qualifying for legacy subtitle migration after its first play.
-    var legacySubtitleIDs: [String]? = nil
     var sharedPath: String? = nil
     var fraction: Double {
         if finished { return 1 }
@@ -208,7 +203,6 @@ final class VideoLibrary: ObservableObject {
     @Published private var saved: [SavedRoot] = []
     @Published private var history: [String: PlaybackEntry] = [:]
     @Published private(set) var scanning = false
-    private(set) var completedScan: UUID?
     @Published var notice: String?
 
     private let rootKey = "nagi.folderBookmarks.v1"
@@ -316,7 +310,6 @@ final class VideoLibrary: ObservableObject {
     }
 
     func refresh() {
-        completedScan = nil
         if !historyLoaded {
             let pending = !history.isEmpty
             loadHistoryIfNeeded()
@@ -347,15 +340,12 @@ final class VideoLibrary: ObservableObject {
             // A slow file provider must not prevent the user from playing local movies.
             let local = Task.detached(priority: .userInitiated) { try LibraryIndex.readDocuments() }
             let scan = Task.detached(priority: .userInitiated) { try LibraryIndex.read(scopes) }
-            var readLocal = false, readMounts = false
             await withTaskCancellationHandler {
                 if let result = try? await local.value, !Task.isCancelled {
                     documents = result
-                    readLocal = true
                 }
                 if let result = try? await scan.value, !Task.isCancelled {
                     index = result
-                    readMounts = true
                     reconcileOverlaps()
                 }
             } onCancel: {
@@ -365,8 +355,6 @@ final class VideoLibrary: ObservableObject {
             guard !Task.isCancelled else { return }
             if documents.skipped || index.skipped {
                 notice = "部分文件暂时无法读取，请检查文件夹权限后下拉刷新。"
-            } else if readLocal && readMounts {
-                completedScan = UUID()
             }
             scanning = false
         }
@@ -439,15 +427,9 @@ final class VideoLibrary: ObservableObject {
         var changed = false
         var merged = history
         for ids in index.aliases.values where ids.count > 1 {
-            let candidates = ids.compactMap { id -> (String, PlaybackEntry)? in
-                guard let movie = index.movies[id], let item = entry(movie) else { return nil }
-                return (id, item)
-            }.sorted { $0.1.date > $1.1.date }
-            guard var latest = candidates.first?.1 else { continue }
+            let candidates = ids.compactMap { id in index.movies[id].flatMap { entry($0) } }
+            guard var latest = candidates.max(by: { $0.date < $1.date }) else { continue }
             latest.sharedPath = index.movies[ids[0]]?.storageID
-            var seen = Set<String>()
-            latest.legacySubtitleIDs = candidates.flatMap { $0.1.legacySubtitleIDs ?? [$0.0] }
-                .filter { seen.insert($0).inserted }
             for id in ids where merged[id] != latest {
                 guard let movie = index.movies[id], movie.size == latest.fileSize,
                       movie.modified == latest.modified else { continue }
@@ -456,24 +438,6 @@ final class VideoLibrary: ObservableObject {
             }
         }
         if changed { history = merged; saveHistory() }
-    }
-
-    // Only enumerate unmatched imports on request and after a complete scan.
-    func subtitleInventory() -> [Movie]? {
-        guard completedScan != nil, !scanning,
-              !roots.contains(where: \.unavailable),
-              !documents.folders.values.contains(where: \.unavailable),
-              !index.folders.values.contains(where: \.unavailable) else { return nil }
-        return documents.movies.values.map { subtitleSource(for: $0) }
-            + index.movies.values.map { subtitleSource(for: $0) }
-    }
-
-    func subtitleSource(for movie: Movie) -> Movie {
-        var result = movie
-        if let previous = entry(movie) {
-            result.migratableSubtitleIDs = previous.legacySubtitleIDs ?? [movie.id]
-        }
-        return result
     }
 
     func entry(_ movie: Movie) -> PlaybackEntry? {
@@ -489,7 +453,6 @@ final class VideoLibrary: ObservableObject {
         let item = PlaybackEntry(position: finished ? 0 : min(duration, max(0, position)),
                                  duration: duration, finished: finished, date: Date(),
                                  fileSize: movie.size, modified: movie.modified,
-                                 legacySubtitleIDs: subtitleSource(for: movie).migratableSubtitleIDs,
                                  sharedPath: movie.rootID == LibraryFolder.localID ? nil : movie.storageID)
         for id in locations(for: movie) { history[id] = item }
         saveHistory()
